@@ -9,6 +9,7 @@ import java.security.cert.X509Certificate
 import javax.net.ssl.SSLContext
 import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
+import javax.security.auth.x500.X500Principal
 
 object MpeiCertificates {
 
@@ -78,6 +79,8 @@ NtKxgokscqS+POg/vbtKgld0nvUr6k5OLUUJb7+rzdknkDcvgWm1zsS9oNCYIKOI
 a+s=
 -----END CERTIFICATE-----"""
 
+    private const val SAN_TYPE_DNS_NAME = 2
+
     private val cf: CertificateFactory by lazy { CertificateFactory.getInstance("X.509") }
 
     fun getMpeiCertificates(): List<X509Certificate> {
@@ -87,28 +90,38 @@ a+s=
     }
 
     fun createMpeiTrustManager(imapHost: String = "mail.mpei.ru"): X509TrustManager {
+        return createMpeiTrustManager(imapHost, customCertificates = null)
+    }
+
+    internal fun createMpeiTrustManager(
+        imapHost: String = "mail.mpei.ru",
+        customCertificates: List<X509Certificate>?
+    ): X509TrustManager {
+        val mpeiCerts = customCertificates ?: getMpeiCertificates()
         val keyStore = KeyStore.getInstance(KeyStore.getDefaultType()).apply {
             load(null, null)
         }
 
-        // Подключаем системные доверенные корневые сертификаты Android
-        try {
-            val systemTmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply {
-                init(null as KeyStore?)
-            }
-            for (tm in systemTmf.trustManagers) {
-                if (tm is X509TrustManager) {
-                    for (cert in tm.acceptedIssuers) {
-                        try {
-                            keyStore.setCertificateEntry(cert.subjectX500Principal.name, cert)
-                        } catch (_: Exception) {}
+        // Подключаем системные доверенные корневые сертификаты Android (только для стандартных публичных ЦА)
+        if (customCertificates == null) {
+            try {
+                val systemTmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply {
+                    init(null as KeyStore?)
+                }
+                for (tm in systemTmf.trustManagers) {
+                    if (tm is X509TrustManager) {
+                        for (cert in tm.acceptedIssuers) {
+                            try {
+                                keyStore.setCertificateEntry(cert.subjectX500Principal.name, cert)
+                            } catch (_: Exception) {}
+                        }
                     }
                 }
-            }
-        } catch (_: Exception) {}
+            } catch (_: Exception) {}
+        }
 
         // Добавляем официальные доверенные сертификаты НИУ «МЭИ» (Root CA и Intermediate SubCA)
-        for ((idx, cert) in getMpeiCertificates().withIndex()) {
+        for ((idx, cert) in mpeiCerts.withIndex()) {
             keyStore.setCertificateEntry("mpei_ca_$idx", cert)
         }
 
@@ -129,89 +142,225 @@ a+s=
 
                 val leaf = chain[0]
 
-                // 1. Строгая проверка соответствия хоста (mail.mpei.ru) в SAN или CN конечного сертификата (RFC 6125)
-                val sans = try {
-                    leaf.subjectAlternativeNames?.mapNotNull { it.getOrNull(1)?.toString() } ?: emptyList()
-                } catch (_: Exception) {
-                    emptyList()
-                }
-
-                val cn = Regex("""(?:^|,)\s*CN=([^,]+)""", RegexOption.IGNORE_CASE)
-                    .find(leaf.subjectX500Principal.name)
-                    ?.groupValues?.getOrNull(1)?.trim()
-
-                fun matchPattern(pattern: String?, target: String): Boolean {
-                    if (pattern == null) return false
-                    if (pattern.equals(target, ignoreCase = true)) return true
-                    if (pattern.startsWith("*.")) {
-                        val suffix = pattern.removePrefix("*.")
-                        val targetParts = target.split(".")
-                        if (targetParts.size >= 2) {
-                            val targetSuffix = targetParts.drop(1).joinToString(".")
-                            return targetSuffix.equals(suffix, ignoreCase = true)
-                        }
-                    }
-                    return false
-                }
-
-                val matchesHost = sans.any { matchPattern(it, imapHost) } || matchPattern(cn, imapHost)
-
-                if (!matchesHost) {
-                    throw CertificateException("Сертификат сервера (${leaf.subjectX500Principal.name}) не соответствует имени хоста '$imapHost' ни в SAN, ни в CN")
-                }
+                // 1. Строгая проверка соответствия хоста по RFC 6125:
+                // - из subjectAlternativeNames берутся только записи типа 2 (dNSName);
+                // - при наличии хотя бы одного dNSName проверяется ТОЛЬКО SAN без отката на CN;
+                // - CN проверяется только при отсутствии dNSName в SAN и парсится из RFC 2253 DN.
+                verifyHostnameRfc6125(leaf, imapHost)
 
                 // 2. Валидация криптографической цепочки сертификатов
-                // Сначала пробуем системный валидатор (на случай стандартных системных или публичных CA)
-                try {
-                    delegate.checkServerTrusted(chain, authType)
-                    return
-                } catch (systemEx: Exception) {
-                    ru.mpei.assistant.util.AppLogger.d("MPEI_TLS", "System TrustManager rejected chain (${systemEx.message}). Verifying against pinned MPEI corporate CA...")
+                if (customCertificates == null) {
+                    try {
+                        delegate.checkServerTrusted(chain, authType)
+                        return
+                    } catch (systemEx: Exception) {
+                        ru.mpei.assistant.util.AppLogger.d(
+                            "MPEI_TLS",
+                            "System TrustManager rejected chain (${systemEx.message}). Verifying against pinned MPEI corporate CA..."
+                        )
+                    }
                 }
 
-                // Если системный валидатор отклонил цепочку (в частности, Android Conscrypt отклоняет SHA-1 подписи
-                // корпоративных SubCA с ошибкой 'Unacceptable certificate'), проводим прямую криптографическую валидацию
-                // по закреплённым официальным сертификатам НИУ «МЭИ».
-                verifyMpeiCorporateChain(chain)
+                verifyMpeiCorporateChain(chain, mpeiCerts)
             }
 
             override fun getAcceptedIssuers(): Array<X509Certificate> {
-                val mpeiCerts = getMpeiCertificates().toTypedArray()
-                return delegate.acceptedIssuers + mpeiCerts
+                val pinned = mpeiCerts.toTypedArray()
+                return delegate.acceptedIssuers + pinned
             }
         }
     }
+
+    internal fun verifyHostnameRfc6125(leaf: X509Certificate, targetHost: String) {
+        val dnsNames = try {
+            leaf.subjectAlternativeNames
+                ?.filter { (it.getOrNull(0) as? Number)?.toInt() == SAN_TYPE_DNS_NAME }
+                ?.mapNotNull { it.getOrNull(1)?.toString()?.trim()?.takeIf { s -> s.isNotEmpty() } }
+                ?: emptyList()
+        } catch (_: Exception) {
+            emptyList()
+        }
+
+        val matchesHost = if (dnsNames.isNotEmpty()) {
+            dnsNames.any { matchHostPattern(it, targetHost) }
+        } else {
+            val cn = extractCommonName(leaf.subjectX500Principal)
+            matchHostPattern(cn, targetHost)
+        }
+
+        if (!matchesHost) {
+            throw CertificateException(
+                "Сертификат сервера (${leaf.subjectX500Principal.name}) не соответствует имени хоста '$targetHost'"
+            )
+        }
+    }
+
+    private fun matchHostPattern(pattern: String?, target: String): Boolean {
+        if (pattern.isNullOrBlank()) return false
+        val normPattern = pattern.trim().trimEnd('.')
+        val normTarget = target.trim().trimEnd('.')
+        if (normPattern.equals(normTarget, ignoreCase = true)) return true
+        if (normPattern.startsWith("*.") && !normPattern.substring(2).contains('*')) {
+            val suffix = normPattern.removePrefix("*.")
+            if (suffix.contains('.')) {
+                val targetParts = normTarget.split(".")
+                if (targetParts.size >= 2) {
+                    val targetSuffix = targetParts.drop(1).joinToString(".")
+                    return targetSuffix.equals(suffix, ignoreCase = true)
+                }
+            }
+        }
+        return false
+    }
+
+    /**
+     * Корректный разбор CN из RFC 2253 X.500 DN с учётом экранированных символов и кавычек.
+     */
+    internal fun extractCommonName(principal: X500Principal): String? {
+        val dn = principal.getName(X500Principal.RFC2253)
+        val rdns = splitUnescaped(dn, ',')
+        for (rdn in rdns) {
+            val avas = splitUnescaped(rdn, '+')
+            for (ava in avas) {
+                val eqIdx = ava.indexOf('=')
+                if (eqIdx <= 0) continue
+                val attrType = ava.substring(0, eqIdx).trim()
+                if (attrType.equals("CN", ignoreCase = true) || attrType == "2.5.4.3") {
+                    val rawVal = ava.substring(eqIdx + 1).trim()
+                    val decoded = unescapeRfc2253Value(rawVal)
+                    if (decoded.isNotEmpty()) return decoded
+                }
+            }
+        }
+        return null
+    }
+
+    private fun splitUnescaped(input: String, delimiter: Char): List<String> {
+        val parts = mutableListOf<String>()
+        val current = StringBuilder()
+        var escaped = false
+        var inQuotes = false
+        for (ch in input) {
+            when {
+                escaped -> {
+                    current.append(ch)
+                    escaped = false
+                }
+                ch == '\\' -> {
+                    current.append(ch)
+                    escaped = true
+                }
+                ch == '"' -> {
+                    current.append(ch)
+                    inQuotes = !inQuotes
+                }
+                ch == delimiter && !inQuotes -> {
+                    parts.add(current.toString())
+                    current.setLength(0)
+                }
+                else -> current.append(ch)
+            }
+        }
+        parts.add(current.toString())
+        return parts
+    }
+
+    private fun unescapeRfc2253Value(raw: String): String {
+        val trimmed = raw.trim()
+        // DER-encoded hex string (#...)
+        if (trimmed.startsWith("#") && trimmed.length >= 5) {
+            val hex = trimmed.substring(1)
+            if (hex.length % 2 == 0) {
+                try {
+                    val der = ByteArray(hex.length / 2) { i ->
+                        hex.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+                    }
+                    // Skip ASN.1 tag + length for simple UTF8String/PrintableString
+                    if (der.size >= 2 && (der[1].toInt() and 0x80) == 0) {
+                        val len = der[1].toInt() and 0x7F
+                        if (2 + len <= der.size) {
+                            return String(der, 2, len, Charsets.UTF_8)
+                        }
+                    }
+                } catch (_: Exception) {}
+            }
+        }
+
+        val unquoted = if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+            trimmed.substring(1, trimmed.length - 1)
+        } else trimmed
+
+        val out = StringBuilder()
+        var i = 0
+        while (i < unquoted.length) {
+            val ch = unquoted[i]
+            if (ch == '\\' && i + 1 < unquoted.length) {
+                val next = unquoted[i + 1]
+                // RFC 2253 hex pair \XX
+                if (i + 2 < unquoted.length && next.isHexDigit() && unquoted[i + 2].isHexDigit()) {
+                    val byteList = mutableListOf<Byte>()
+                    var j = i
+                    while (j + 2 < unquoted.length && unquoted[j] == '\\' &&
+                        unquoted[j + 1].isHexDigit() && unquoted[j + 2].isHexDigit()
+                    ) {
+                        byteList.add(unquoted.substring(j + 1, j + 3).toInt(16).toByte())
+                        j += 3
+                    }
+                    out.append(String(byteList.toByteArray(), Charsets.UTF_8))
+                    i = j
+                    continue
+                }
+                out.append(next)
+                i += 2
+            } else {
+                out.append(ch)
+                i++
+            }
+        }
+        return out.toString()
+    }
+
+    private fun Char.isHexDigit(): Boolean =
+        this in '0'..'9' || this in 'a'..'f' || this in 'A'..'F'
 
     /**
      * Прямая криптографическая проверка цепочки сертификатов по закреплённым Root CA и Intermediate SubCA НИУ «МЭИ».
      */
     fun verifyMpeiCorporateChain(chain: Array<out X509Certificate>) {
+        verifyMpeiCorporateChain(chain, getMpeiCertificates())
+    }
+
+    internal fun verifyMpeiCorporateChain(
+        chain: Array<out X509Certificate>,
+        mpeiCerts: List<X509Certificate>
+    ) {
         if (chain.isEmpty()) {
             throw CertificateException("Цепочка сертификатов сервера пуста")
         }
+        require(mpeiCerts.isNotEmpty()) { "Список доверенных сертификатов МЭИ пуст" }
 
         val leaf = chain[0]
         leaf.checkValidity()
 
-        val mpeiCerts = getMpeiCertificates()
         val rootCa = mpeiCerts[0]
-        val intermediateCa = mpeiCerts[1]
+        val intermediateCa = mpeiCerts.getOrNull(1)
 
         rootCa.checkValidity()
-        intermediateCa.checkValidity()
-
-        // Проверяем подпись промежуточного центра МЭИ корневым центром МЭИ
-        intermediateCa.verify(rootCa.publicKey)
 
         var verified = false
         var lastError: Exception? = null
 
-        // 1. Проверяем подпись конечного сертификата публичным ключом промежуточного CA
-        try {
-            leaf.verify(intermediateCa.publicKey)
-            verified = true
-        } catch (e: Exception) {
-            lastError = e
+        // 1. Проверяем подпись конечного сертификата встроенным промежуточным CA
+        //    (checkValidity() и verify(rootCa) выполняются только внутри ветки 1, чтобы ротация SubCA не ломала ветки 2 и 3)
+        if (intermediateCa != null) {
+            try {
+                intermediateCa.checkValidity()
+                intermediateCa.verify(rootCa.publicKey)
+                leaf.verify(intermediateCa.publicKey)
+                verified = true
+            } catch (e: Exception) {
+                lastError = e
+            }
         }
 
         // 2. Либо напрямую корневым CA
@@ -224,10 +373,17 @@ a+s=
             }
         }
 
-        // 3. Если сервер прислал промежуточный сертификат в цепочке, проверяем и его
+        // 3. Если сервер прислал промежуточный сертификат в цепочке, проверяем его статус CA, keyCertSign, срок и подпись от rootCa
         if (!verified && chain.size > 1) {
             val serverIntermediate = chain[1]
             try {
+                if (serverIntermediate.basicConstraints < 0) {
+                    throw CertificateException("Промежуточный сертификат chain[1] не является CA (basicConstraints=${serverIntermediate.basicConstraints})")
+                }
+                val ku = serverIntermediate.keyUsage
+                if (ku != null && (ku.size <= 5 || !ku[5])) {
+                    throw CertificateException("Промежуточный сертификат chain[1] не имеет флага keyCertSign")
+                }
                 serverIntermediate.checkValidity()
                 serverIntermediate.verify(rootCa.publicKey)
                 leaf.verify(serverIntermediate.publicKey)
@@ -238,7 +394,10 @@ a+s=
         }
 
         if (!verified) {
-            throw CertificateException("Сертификат сервера (${leaf.subjectX500Principal.name}) не подписан доверенным удостоверяющим центром НИУ «МЭИ»", lastError)
+            throw CertificateException(
+                "Сертификат сервера (${leaf.subjectX500Principal.name}) не подписан доверенным удостоверяющим центром НИУ «МЭИ»",
+                lastError
+            )
         }
     }
 

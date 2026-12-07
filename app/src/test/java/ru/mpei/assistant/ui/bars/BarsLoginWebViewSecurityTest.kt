@@ -15,7 +15,7 @@ class BarsLoginWebViewSecurityTest {
             return false
         }
         val scheme = uri.scheme?.lowercase() ?: return false
-        if (scheme != "https" && scheme != "http") return false
+        if (scheme != "https") return false
         val host = uri.host?.lowercase() ?: return false
         return host == "bars.mpei.ru" || host == "mpei.ru" || host.endsWith(".mpei.ru")
     }
@@ -40,7 +40,9 @@ class BarsLoginWebViewSecurityTest {
         assertFalse(isAllowedUrl("https://bars.mpei.ru.attacker.com/login"))
         assertFalse(isAllowedUrl("https://phishingmpei.ru"))
         assertFalse(isAllowedUrl("https://mpei.ru.attacker.com"))
-        // Небезопасные схемы
+        // Небезопасные схемы (в т.ч. http:// без TLS)
+        assertFalse(isAllowedUrl("http://bars.mpei.ru/bars_web/"))
+        assertFalse(isAllowedUrl("intent://bars.mpei.ru/#Intent;scheme=https;end"))
         assertFalse(isAllowedUrl("javascript:alert(1)"))
         assertFalse(isAllowedUrl("file:///android_asset/exploit.html"))
         assertFalse(isAllowedUrl(null))

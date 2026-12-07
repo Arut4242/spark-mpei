@@ -6,6 +6,8 @@ import android.graphics.Bitmap
 import android.net.Uri
 import android.webkit.CookieManager
 import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
+import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.foundation.background
@@ -35,6 +37,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -60,11 +63,54 @@ fun BarsLoginWebView(
 
     fun isAllowedUrl(url: String?): Boolean {
         if (url.isNullOrBlank()) return false
-        val uri = Uri.parse(url)
+        val uri = try {
+            Uri.parse(url)
+        } catch (_: Exception) {
+            return false
+        }
         val scheme = uri.scheme?.lowercase() ?: return false
-        if (scheme != "https" && scheme != "http") return false
+        if (scheme != "https") return false
         val host = uri.host?.lowercase() ?: return false
         return host == "bars.mpei.ru" || host == "mpei.ru" || host.endsWith(".mpei.ru")
+    }
+
+    fun clearWebViewSessionData(webView: WebView?) {
+        try {
+            val cookieManager = CookieManager.getInstance()
+            cookieManager.removeAllCookies(null)
+            cookieManager.flush()
+        } catch (_: Exception) {}
+        try {
+            WebStorage.getInstance().deleteAllData()
+        } catch (_: Exception) {}
+        try {
+            webView?.apply {
+                clearCache(true)
+                clearHistory()
+                clearFormData()
+            }
+        } catch (_: Exception) {}
+    }
+
+    fun launchExternalHttpsIfAllowed(context: android.content.Context?, rawUrl: String?) {
+        val uri = try {
+            rawUrl?.let { Uri.parse(it) }
+        } catch (_: Exception) {
+            null
+        }
+        val scheme = uri?.scheme?.lowercase()
+        if (scheme != "https" || uri.host.isNullOrBlank()) {
+            ru.mpei.assistant.util.AppLogger.w("BARS_LOGIN", "Blocked non-HTTPS external URI scheme in WebView: $scheme")
+            return
+        }
+        try {
+            val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+                addCategory(Intent.CATEGORY_BROWSABLE)
+            }
+            context?.startActivity(intent)
+        } catch (e: Exception) {
+            ru.mpei.assistant.util.AppLogger.e("BARS_LOGIN", "Failed to launch external browser for $rawUrl", e)
+        }
     }
 
     fun captureAndComplete() {
@@ -76,9 +122,18 @@ fun BarsLoginWebView(
         val combined = listOfNotNull(c1, c2).distinct().joinToString("; ")
         if (combined.isNotBlank()) {
             ru.mpei.assistant.util.AppLogger.i("BARS_LOGIN", "Cookies captured successfully! Total len=${combined.length}, url=$currentUrl")
+            clearWebViewSessionData(webViewInstance)
             onLoginSuccess(combined, currentUrl)
         } else {
             ru.mpei.assistant.util.AppLogger.w("BARS_LOGIN", "captureAndComplete called, but cookies are empty!")
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            clearWebViewSessionData(webViewInstance)
+            webViewInstance?.destroy()
+            webViewInstance = null
         }
     }
 
@@ -185,6 +240,11 @@ fun BarsLoginWebView(
                         webViewInstance = this
                         settings.javaScriptEnabled = true
                         settings.domStorageEnabled = true
+                        settings.allowFileAccess = false
+                        settings.allowContentAccess = false
+                        settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                        @Suppress("DEPRECATION")
+                        settings.saveFormData = false
                         settings.userAgentString =
                             "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36"
 
@@ -200,12 +260,7 @@ fun BarsLoginWebView(
                                     return false
                                 }
                                 ru.mpei.assistant.util.AppLogger.w("BARS_LOGIN", "Blocked external navigation in WebView to: $url")
-                                try {
-                                    val intent = Intent(Intent.ACTION_VIEW, request?.url)
-                                    view?.context?.startActivity(intent)
-                                } catch (e: Exception) {
-                                    ru.mpei.assistant.util.AppLogger.e("BARS_LOGIN", "Failed to launch external browser for $url", e)
-                                }
+                                launchExternalHttpsIfAllowed(view?.context, url)
                                 return true
                             }
 
@@ -215,12 +270,7 @@ fun BarsLoginWebView(
                                     return false
                                 }
                                 ru.mpei.assistant.util.AppLogger.w("BARS_LOGIN", "Blocked external navigation in WebView to: $url")
-                                try {
-                                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
-                                    view?.context?.startActivity(intent)
-                                } catch (e: Exception) {
-                                    ru.mpei.assistant.util.AppLogger.e("BARS_LOGIN", "Failed to launch external browser for $url", e)
-                                }
+                                launchExternalHttpsIfAllowed(view?.context, url)
                                 return true
                             }
 

@@ -12,9 +12,9 @@ import android.widget.Toast
 import ru.mpei.assistant.BuildConfig
 import java.io.File
 import java.io.FileWriter
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
+import java.time.LocalDateTime
+import java.time.LocalTime
+import java.time.format.DateTimeFormatter
 import java.util.concurrent.ConcurrentLinkedQueue
 
 object AppLogger {
@@ -23,7 +23,8 @@ object AppLogger {
     private const val MAX_MEMORY_LOGS = 1500
     private const val MAX_LOG_FILE_SIZE = 512 * 1024L // 512 КБ лимит файла логов с ротацией
     private val memoryLogs = ConcurrentLinkedQueue<String>()
-    private val timeFormat = SimpleDateFormat("HH:mm:ss.SSS", Locale.getDefault())
+    private val timeFormatter: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm:ss.SSS")
+    private val fullDateFormatter: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
     private var logFile: File? = null
 
     fun init(context: Context) {
@@ -68,7 +69,20 @@ object AppLogger {
         var text = message
 
         // 1. Сессионные куки, токены и пароли
-        text = text.replace(Regex("""(?i)(\.ASPXAUTH|password|passwd|pass|token|secret)\s*[:=]\s*([^;&\s,]+)""")) { mr ->
+        text = text.replace(
+            Regex("""(?i)(\.ASPXAUTH|ASP\.NET_SessionId|JSESSIONID|__RequestVerificationToken|password|passwd|pass|token|secret)\s*[:=]\s*([^;&\s,]+)""")
+        ) { mr ->
+            "${mr.groupValues[1]}=[СКРЫТО]"
+        }
+
+        // 1b. HTTP заголовки авторизации и Cookie / Set-Cookie
+        text = text.replace(Regex("""(?i)\b(Authorization)\s*[:=]\s*(?:Bearer\s+)?([^\r\n,;]+)""")) { mr ->
+            "${mr.groupValues[1]}=[СКРЫТО]"
+        }
+        text = text.replace(Regex("""(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+""")) {
+            "Bearer [СКРЫТО]"
+        }
+        text = text.replace(Regex("""(?i)(?<!Response\s)\b(Set-Cookie|Cookie)\s*[:=]\s*([^\r\n]+)""")) { mr ->
             "${mr.groupValues[1]}=[СКРЫТО]"
         }
 
@@ -131,12 +145,12 @@ object AppLogger {
 
     private fun log(level: String, tag: String, message: String) {
         val sanitized = sanitize(message)
-        val time = timeFormat.format(Date())
+        val time = LocalTime.now().format(timeFormatter)
         val entry = "[$time][$level][$tag] $sanitized"
 
         when (level) {
-            "DEBUG" -> Log.d(tag, sanitized)
-            "INFO" -> Log.i(tag, sanitized)
+            "DEBUG" -> if (BuildConfig.DEBUG) Log.d(tag, sanitized)
+            "INFO" -> if (BuildConfig.DEBUG) Log.i(tag, sanitized)
             "WARN" -> Log.w(tag, sanitized)
             "ERROR" -> Log.e(tag, sanitized)
         }
@@ -168,7 +182,7 @@ object AppLogger {
         sb.appendLine("==========================================")
         sb.appendLine("       SPARK MPEI SYSTEM DIAGNOSTICS      ")
         sb.appendLine("==========================================")
-        sb.appendLine("Time: ${SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(Date())}")
+        sb.appendLine("Time: ${LocalDateTime.now().format(fullDateFormatter)}")
         sb.appendLine("App Version: ${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE})")
         sb.appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL}")
         sb.appendLine("Android: ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT})")
@@ -187,8 +201,12 @@ object AppLogger {
     fun clear() {
         memoryLogs.clear()
         try {
-            logFile?.delete()
-            logFile?.createNewFile()
+            logFile?.let { file ->
+                val oldFile = File(file.parentFile, "${file.name}.old")
+                if (oldFile.exists()) oldFile.delete()
+                file.delete()
+                file.createNewFile()
+            }
         } catch (_: Exception) {}
     }
 

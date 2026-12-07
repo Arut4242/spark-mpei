@@ -8,9 +8,21 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import ru.mpei.assistant.data.network.OsepMailClient
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.math.BigInteger
+import java.security.KeyPair
+import java.security.KeyPairGenerator
+import java.security.PrivateKey
+import java.security.PublicKey
+import java.security.Signature
 import java.security.cert.CertificateException
 import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
+import javax.security.auth.x500.X500Principal
 
 class MpeiCertificatesTest {
 
@@ -58,6 +70,137 @@ YLa/czklbyuyEwDIBfz01hQDOYlowkk7aUvQ/gIP2u61y/twkmo+4DN7A5I=
         private fun parsePem(pem: String): X509Certificate {
             val cf = CertificateFactory.getInstance("X.509")
             return cf.generateCertificate(ByteArrayInputStream(pem.toByteArray(Charsets.UTF_8))) as X509Certificate
+        }
+
+        // Pure-JDK ASN.1 DER X.509 v3 generator for unit tests (no internal JDK APIs)
+        private fun derTag(tag: Int, content: ByteArray): ByteArray {
+            val out = ByteArrayOutputStream()
+            out.write(tag)
+            val len = content.size
+            when {
+                len < 128 -> out.write(len)
+                len < 256 -> {
+                    out.write(0x81)
+                    out.write(len)
+                }
+                else -> {
+                    out.write(0x82)
+                    out.write((len shr 8) and 0xFF)
+                    out.write(len and 0xFF)
+                }
+            }
+            out.write(content)
+            return out.toByteArray()
+        }
+
+        private fun derSeq(vararg items: ByteArray): ByteArray {
+            val out = ByteArrayOutputStream()
+            items.forEach { out.write(it) }
+            return derTag(0x30, out.toByteArray())
+        }
+
+        private fun derSet(vararg items: ByteArray): ByteArray {
+            val out = ByteArrayOutputStream()
+            items.forEach { out.write(it) }
+            return derTag(0x31, out.toByteArray())
+        }
+
+        private fun derInt(value: BigInteger): ByteArray = derTag(0x02, value.toByteArray())
+
+        private fun derBitString(bytes: ByteArray, unusedBits: Int = 0): ByteArray {
+            val out = ByteArrayOutputStream()
+            out.write(unusedBits)
+            out.write(bytes)
+            return derTag(0x03, out.toByteArray())
+        }
+
+        private fun derOctetString(bytes: ByteArray): ByteArray = derTag(0x04, bytes)
+
+        private fun derOid(vararg oidBytes: Int): ByteArray =
+            derTag(0x06, oidBytes.map { it.toByte() }.toByteArray())
+
+        private fun derUtcTime(date: Date): ByteArray {
+            val fmt = SimpleDateFormat("yyMMddHHmmss'Z'", Locale.US).apply {
+                timeZone = TimeZone.getTimeZone("UTC")
+            }
+            return derTag(0x17, fmt.format(date).toByteArray(Charsets.US_ASCII))
+        }
+
+        private fun derAlgSha256WithRsa(): ByteArray = derSeq(
+            derOid(0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0B), // 1.2.840.113549.1.1.11
+            derTag(0x05, ByteArray(0))
+        )
+
+        private fun derExtension(oid: ByteArray, critical: Boolean, value: ByteArray): ByteArray {
+            return if (critical) {
+                derSeq(oid, derTag(0x01, byteArrayOf(0xFF.toByte())), derOctetString(value))
+            } else {
+                derSeq(oid, derOctetString(value))
+            }
+        }
+
+        private fun buildTestCert(
+            subjectCn: String,
+            issuerPrincipal: X500Principal,
+            subjectKey: PublicKey,
+            issuerKey: PrivateKey,
+            serial: Long,
+            notBefore: Date = Date(System.currentTimeMillis() - 86_400_000L),
+            notAfter: Date = Date(System.currentTimeMillis() + 30L * 86_400_000L),
+            isCa: Boolean? = null,
+            keyUsageByte: Int? = null,
+            sanDnsNames: List<String> = emptyList(),
+            sanRfc822Names: List<String> = emptyList()
+        ): X509Certificate {
+            val subjectPrincipal = X500Principal("CN=$subjectCn")
+            val exts = mutableListOf<ByteArray>()
+
+            if (isCa != null) {
+                // OID 2.5.29.19 basicConstraints
+                val bcSeq = if (isCa) derSeq(derTag(0x01, byteArrayOf(0xFF.toByte()))) else derSeq()
+                exts.add(derExtension(derOid(0x55, 0x1D, 0x13), critical = true, bcSeq))
+            }
+            if (keyUsageByte != null) {
+                // OID 2.5.29.15 keyUsage
+                exts.add(derExtension(derOid(0x55, 0x1D, 0x0F), critical = true, derBitString(byteArrayOf(keyUsageByte.toByte()), 0)))
+            }
+            if (sanDnsNames.isNotEmpty() || sanRfc822Names.isNotEmpty()) {
+                // OID 2.5.29.17 subjectAltName
+                val sanEntries = mutableListOf<ByteArray>()
+                sanRfc822Names.forEach { sanEntries.add(derTag(0x81, it.toByteArray(Charsets.UTF_8))) } // [1] rfc822Name
+                sanDnsNames.forEach { sanEntries.add(derTag(0x82, it.toByteArray(Charsets.UTF_8))) }   // [2] dNSName
+                exts.add(derExtension(derOid(0x55, 0x1D, 0x11), critical = false, derSeq(*sanEntries.toTypedArray())))
+            }
+
+            val versionField = derTag(0xA0, derInt(BigInteger.valueOf(2))) // v3
+            val validity = derSeq(derUtcTime(notBefore), derUtcTime(notAfter))
+            val spki = subjectKey.encoded
+            val tbsFields = mutableListOf(
+                versionField,
+                derInt(BigInteger.valueOf(serial)),
+                derAlgSha256WithRsa(),
+                issuerPrincipal.encoded,
+                validity,
+                subjectPrincipal.encoded,
+                spki
+            )
+            if (exts.isNotEmpty()) {
+                tbsFields.add(derTag(0xA3, derSeq(*exts.toTypedArray())))
+            }
+            val tbsCert = derSeq(*tbsFields.toTypedArray())
+
+            val sig = Signature.getInstance("SHA256withRSA").apply {
+                initSign(issuerKey)
+                update(tbsCert)
+            }.sign()
+
+            val fullCert = derSeq(tbsCert, derAlgSha256WithRsa(), derBitString(sig))
+            val cf = CertificateFactory.getInstance("X.509")
+            return cf.generateCertificate(ByteArrayInputStream(fullCert)) as X509Certificate
+        }
+
+        private fun generateRsaKeyPair(): KeyPair {
+            return KeyPairGenerator.getInstance("RSA").apply { initialize(2048) }.generateKeyPair()
         }
     }
 
@@ -151,5 +294,158 @@ YLa/czklbyuyEwDIBfz01hQDOYlowkk7aUvQ/gIP2u61y/twkmo+4DN7A5I=
         assertThrows(CertificateException::class.java) {
             MpeiCertificates.verifyMpeiCorporateChain(arrayOf(mitmCert))
         }
+    }
+
+    @Test
+    fun testRejectsChainWhereServerIntermediateIsNotCa() {
+        val rootKp = generateRsaKeyPair()
+        val nonCaKp = generateRsaKeyPair()
+        val leafKp = generateRsaKeyPair()
+
+        val rootCert = buildTestCert(
+            subjectCn = "Test MPEI Root CA",
+            issuerPrincipal = X500Principal("CN=Test MPEI Root CA"),
+            subjectKey = rootKp.public,
+            issuerKey = rootKp.private,
+            serial = 1L,
+            isCa = true,
+            keyUsageByte = 0x04 // keyCertSign (bit 5 in MSB-first: 0x80>>5 = 0x04)
+        )
+        val expiredEmbeddedSubCa = buildTestCert(
+            subjectCn = "Expired SubCA",
+            issuerPrincipal = rootCert.subjectX500Principal,
+            subjectKey = generateRsaKeyPair().public,
+            issuerKey = rootKp.private,
+            serial = 2L,
+            notBefore = Date(System.currentTimeMillis() - 10L * 86_400_000L),
+            notAfter = Date(System.currentTimeMillis() - 1L * 86_400_000L),
+            isCa = true,
+            keyUsageByte = 0x04
+        )
+        // chain[1] подписан rootCa, но НЕ является CA (basicConstraints = -1, т.е. extension отсутствует или CA=false)
+        val nonCaIntermediate = buildTestCert(
+            subjectCn = "End Entity Pretending To Be Intermediate",
+            issuerPrincipal = rootCert.subjectX500Principal,
+            subjectKey = nonCaKp.public,
+            issuerKey = rootKp.private,
+            serial = 3L,
+            isCa = false
+        )
+        val leafSignedByNonCa = buildTestCert(
+            subjectCn = "mail.mpei.ru",
+            issuerPrincipal = nonCaIntermediate.subjectX500Principal,
+            subjectKey = leafKp.public,
+            issuerKey = nonCaKp.private,
+            serial = 4L,
+            sanDnsNames = listOf("mail.mpei.ru")
+        )
+
+        assertThrows(CertificateException::class.java) {
+            MpeiCertificates.verifyMpeiCorporateChain(
+                chain = arrayOf(leafSignedByNonCa, nonCaIntermediate),
+                mpeiCerts = listOf(rootCert, expiredEmbeddedSubCa)
+            )
+        }
+    }
+
+    @Test
+    fun testRejectsCertificateWhenSanHasForeignDomainEvenIfCnMatches() {
+        val rootKp = generateRsaKeyPair()
+        val leafKp = generateRsaKeyPair()
+
+        val rootCert = buildTestCert(
+            subjectCn = "Test MPEI Root CA",
+            issuerPrincipal = X500Principal("CN=Test MPEI Root CA"),
+            subjectKey = rootKp.public,
+            issuerKey = rootKp.private,
+            serial = 10L,
+            isCa = true,
+            keyUsageByte = 0x04
+        )
+        // CN = mail.mpei.ru, но SAN dNSName = evil.com -> по RFC 6125 откат на CN запрещён!
+        val leafWithWrongSan = buildTestCert(
+            subjectCn = "mail.mpei.ru",
+            issuerPrincipal = rootCert.subjectX500Principal,
+            subjectKey = leafKp.public,
+            issuerKey = rootKp.private,
+            serial = 11L,
+            sanDnsNames = listOf("evil.com")
+        )
+
+        val tm = MpeiCertificates.createMpeiTrustManager("mail.mpei.ru", listOf(rootCert))
+        assertThrows(CertificateException::class.java) {
+            tm.checkServerTrusted(arrayOf(leafWithWrongSan), "RSA")
+        }
+
+        // SAN содержит только rfc822Name (не dNSName), а CN = evil.com -> тоже должен быть отклонён!
+        val leafWithRfc822Only = buildTestCert(
+            subjectCn = "evil.com",
+            issuerPrincipal = rootCert.subjectX500Principal,
+            subjectKey = leafKp.public,
+            issuerKey = rootKp.private,
+            serial = 12L,
+            sanRfc822Names = listOf("mail.mpei.ru")
+        )
+        assertThrows(CertificateException::class.java) {
+            tm.checkServerTrusted(arrayOf(leafWithRfc822Only), "RSA")
+        }
+    }
+
+    @Test
+    fun testAcceptsValidChainWithNewServerIntermediateEvenWhenEmbeddedSubCaExpired() {
+        val rootKp = generateRsaKeyPair()
+        val newSubCaKp = generateRsaKeyPair()
+        val leafKp = generateRsaKeyPair()
+
+        val rootCert = buildTestCert(
+            subjectCn = "Test MPEI Root CA",
+            issuerPrincipal = X500Principal("CN=Test MPEI Root CA"),
+            subjectKey = rootKp.public,
+            issuerKey = rootKp.private,
+            serial = 20L,
+            isCa = true,
+            keyUsageByte = 0x04 // keyCertSign
+        )
+        val expiredEmbeddedSubCa = buildTestCert(
+            subjectCn = "Old SubCA",
+            issuerPrincipal = rootCert.subjectX500Principal,
+            subjectKey = generateRsaKeyPair().public,
+            issuerKey = rootKp.private,
+            serial = 21L,
+            notBefore = Date(System.currentTimeMillis() - 10L * 86_400_000L),
+            notAfter = Date(System.currentTimeMillis() - 1L * 86_400_000L),
+            isCa = true,
+            keyUsageByte = 0x04
+        )
+        val newServerSubCa = buildTestCert(
+            subjectCn = "Rotated MPEI SubCA",
+            issuerPrincipal = rootCert.subjectX500Principal,
+            subjectKey = newSubCaKp.public,
+            issuerKey = rootKp.private,
+            serial = 22L,
+            isCa = true,
+            keyUsageByte = 0x04 // keyCertSign
+        )
+        val leafCert = buildTestCert(
+            subjectCn = "mail.mpei.ru",
+            issuerPrincipal = newServerSubCa.subjectX500Principal,
+            subjectKey = leafKp.public,
+            issuerKey = newSubCaKp.private,
+            serial = 23L,
+            sanDnsNames = listOf("mail.mpei.ru")
+        )
+
+        val tm = MpeiCertificates.createMpeiTrustManager(
+            imapHost = "mail.mpei.ru",
+            customCertificates = listOf(rootCert, expiredEmbeddedSubCa)
+        )
+        // Должно успешно пройти без исключений
+        tm.checkServerTrusted(arrayOf(leafCert, newServerSubCa), "RSA")
+    }
+
+    @Test
+    fun testExtractCommonNameHandlesEscapedCommas() {
+        val principal = X500Principal("""CN=mail.mpei.ru,OU=Dept\, One,O="MPEI, Inc.",C=RU""")
+        assertEquals("mail.mpei.ru", MpeiCertificates.extractCommonName(principal))
     }
 }

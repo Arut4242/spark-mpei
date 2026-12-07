@@ -9,6 +9,7 @@ import retrofit2.Retrofit
 import retrofit2.http.GET
 import retrofit2.http.Path
 import retrofit2.http.Query
+import ru.mpei.assistant.BuildConfig
 import ru.mpei.assistant.data.model.schedule.RawLesson
 import ru.mpei.assistant.data.model.schedule.SearchEntity
 import java.util.concurrent.TimeUnit
@@ -54,15 +55,18 @@ interface MpeiScheduleApi {
                 isLenient = true
             }
 
-            val logging = HttpLoggingInterceptor().apply {
-                level = HttpLoggingInterceptor.Level.BASIC
-            }
-
-            val client = OkHttpClient.Builder()
+            val clientBuilder = OkHttpClient.Builder()
                 .connectTimeout(15, TimeUnit.SECONDS)
                 .readTimeout(20, TimeUnit.SECONDS)
-                .addInterceptor(logging)
-                .build()
+
+            if (BuildConfig.DEBUG) {
+                val logging = HttpLoggingInterceptor().apply {
+                    level = HttpLoggingInterceptor.Level.BASIC
+                }
+                clientBuilder.addInterceptor(logging)
+            }
+
+            val client = clientBuilder.build()
 
             return Retrofit.Builder()
                 .baseUrl(BASE_URL)

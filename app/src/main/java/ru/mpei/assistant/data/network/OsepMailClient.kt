@@ -8,9 +8,14 @@ import org.jsoup.Jsoup
 import ru.mpei.assistant.data.model.email.EmailAttachment
 import ru.mpei.assistant.data.model.email.EmailAttachmentParser
 import ru.mpei.assistant.data.model.email.EmailMessage
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
+import java.io.InputStream
 import java.net.URLDecoder
+import java.nio.ByteBuffer
 import java.nio.charset.Charset
+import java.nio.charset.CodingErrorAction
 import java.security.SecureRandom
 import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
@@ -487,16 +492,33 @@ class OsepMailClient {
 
             targetFile.parentFile?.mkdirs()
             val tempFile = File(targetFile.parentFile, "${targetFile.name}.tmp")
-            part.inputStream.use { input ->
-                tempFile.outputStream().use { output ->
-                    input.copyTo(output)
+            try {
+                part.inputStream.use { input ->
+                    tempFile.outputStream().use { output ->
+                        val buffer = ByteArray(16 * 1024)
+                        var totalRead = 0L
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read < 0) break
+                            totalRead += read
+                            if (totalRead > MAX_ATTACHMENT_BYTES) {
+                                throw IOException("Размер вложения '$fileName' превышает лимит 50 МБ")
+                            }
+                            output.write(buffer, 0, read)
+                        }
+                    }
                 }
+                if (!tempFile.renameTo(targetFile)) {
+                    tempFile.copyTo(targetFile, overwrite = true)
+                    tempFile.delete()
+                }
+                Result.success(targetFile)
+            } catch (e: Exception) {
+                try {
+                    if (tempFile.exists()) tempFile.delete()
+                } catch (_: Exception) {}
+                throw e
             }
-            if (!tempFile.renameTo(targetFile)) {
-                tempFile.copyTo(targetFile, overwrite = true)
-                tempFile.delete()
-            }
-            Result.success(targetFile)
         } catch (e: Exception) {
             Result.failure(e)
         } finally {
@@ -757,67 +779,248 @@ class OsepMailClient {
     }
 
     internal fun readPartString(part: Part): String {
-        // 1. Try part.content first (standard JavaMail decoding)
+        val rawContentType = try { part.contentType } catch (_: Exception) { null }
+        val isHtml = try { part.isMimeType("text/html") } catch (_: Exception) { false }
+
+        // 1. Всегда читаем сырые байты (после декодирования Content-Transfer-Encoding),
+        // чтобы обойти дефолтный ISO-8859-1 в JavaMail part.content
+        try {
+            val rawBytes = part.inputStream?.use { readStreamBounded(it, MAX_TEXT_PART_BYTES) }
+            if (rawBytes != null) {
+                val decoded = decodeEmailPartBytes(rawBytes, rawContentType, isHtml)
+                if (decoded.isNotEmpty()) return decoded
+            }
+        } catch (e: Exception) {
+            ru.mpei.assistant.util.AppLogger.w("OSEP_MAIL", "part.inputStream reading failed: ${e.message}")
+        }
+
+        // 2. Fallback на part.content только если inputStream недоступен
         try {
             val content = part.content
             if (content is String) {
-                return content
+                return repairUtf8MojibakeIfNeeded(content)
             }
             if (content is java.io.InputStream) {
-                val charset = extractCharset(part)
-                val text = content.bufferedReader(charset).use { it.readText() }
-                if (text.isNotBlank()) return text
+                val bytes = content.use { readStreamBounded(it, MAX_TEXT_PART_BYTES) }
+                val decoded = decodeEmailPartBytes(bytes, rawContentType, isHtml)
+                if (decoded.isNotEmpty()) return decoded
             }
             if (content is ByteArray) {
-                val charset = extractCharset(part)
-                val text = String(content, charset)
-                if (text.isNotBlank()) return text
+                val bounded = if (content.size > MAX_TEXT_PART_BYTES) {
+                    content.copyOf(MAX_TEXT_PART_BYTES)
+                } else content
+                val decoded = decodeEmailPartBytes(bounded, rawContentType, isHtml)
+                if (decoded.isNotEmpty()) return decoded
             }
         } catch (e: Exception) {
             ru.mpei.assistant.util.AppLogger.w("OSEP_MAIL", "part.content reading failed: ${e.message}")
         }
 
-        // 2. Fallback to raw inputStream with charset detection (handles UnsupportedEncodingException)
-        try {
-            val charset = extractCharset(part)
-            val text = part.inputStream.bufferedReader(charset).use { it.readText() }
-            if (text.isNotBlank()) return text
-        } catch (e: Exception) {
-            ru.mpei.assistant.util.AppLogger.w("OSEP_MAIL", "part.inputStream reading failed: ${e.message}")
-        }
-
-        // 3. Fallback with Windows-1251 (common Russian Exchange charset)
-        try {
-            val text = part.inputStream.bufferedReader(Charset.forName("windows-1251")).use { it.readText() }
-            if (text.isNotBlank()) return text
-        } catch (_: Exception) {}
-
         return ""
     }
 
-    private fun extractCharset(part: Part): Charset {
-        try {
-            val rawContentType = part.contentType
-            if (!rawContentType.isNullOrBlank()) {
-                val ct = try { javax.mail.internet.ContentType(rawContentType) } catch (_: Exception) { null }
-                val charsetName = ct?.getParameter("charset")
-                    ?: Regex("""charset\s*=\s*["']?([^;"'\s]+)""", RegexOption.IGNORE_CASE)
-                        .find(rawContentType)?.groupValues?.getOrNull(1)
-                if (!charsetName.isNullOrBlank()) {
-                    val clean = charsetName.trim().removeSurrounding("\"").removeSurrounding("'").trimEnd(';', ' ')
-                    return try {
-                        Charset.forName(clean)
-                    } catch (_: Exception) {
-                        try {
-                            Charset.forName(clean.replace("-", ""))
-                        } catch (_: Exception) {
-                            Charsets.UTF_8
-                        }
-                    }
+    companion object {
+        const val MAX_TEXT_PART_BYTES = 2 * 1024 * 1024      // 2 МБ лимит на текстовую/HTML часть письма
+        const val MAX_ATTACHMENT_BYTES = 50L * 1024L * 1024L // 50 МБ лимит на вложение
+
+        internal fun readStreamBounded(input: InputStream, maxBytes: Int): ByteArray {
+            val out = ByteArrayOutputStream()
+            val buffer = ByteArray(8192)
+            var remaining = maxBytes
+            while (remaining > 0) {
+                val toRead = minOf(buffer.size, remaining)
+                val read = input.read(buffer, 0, toRead)
+                if (read < 0) break
+                out.write(buffer, 0, read)
+                remaining -= read
+            }
+            return out.toByteArray()
+        }
+
+        private val CP1252_EXTRA_CHARS: Map<Char, Byte> = mapOf(
+            '\u20AC' to 0x80.toByte(), // €
+            '\u201A' to 0x82.toByte(), // ‚
+            '\u0192' to 0x83.toByte(), // ƒ
+            '\u201E' to 0x84.toByte(), // „
+            '\u2026' to 0x85.toByte(), // …
+            '\u2020' to 0x86.toByte(), // †
+            '\u2021' to 0x87.toByte(), // ‡
+            '\u02C6' to 0x88.toByte(), // ˆ
+            '\u2030' to 0x89.toByte(), // ‰
+            '\u0160' to 0x8A.toByte(), // Š
+            '\u2039' to 0x8B.toByte(), // ‹
+            '\u0152' to 0x8C.toByte(), // Œ
+            '\u017D' to 0x8E.toByte(), // Ž
+            '\u2018' to 0x91.toByte(), // ‘
+            '\u2019' to 0x92.toByte(), // ’
+            '\u201C' to 0x93.toByte(), // “
+            '\u201D' to 0x94.toByte(), // ”
+            '\u2022' to 0x95.toByte(), // •
+            '\u2013' to 0x96.toByte(), // –
+            '\u2014' to 0x97.toByte(), // —
+            '\u02DC' to 0x98.toByte(), // ˜
+            '\u2122' to 0x99.toByte(), // ™
+            '\u0161' to 0x9A.toByte(), // š
+            '\u203A' to 0x9B.toByte(), // ›
+            '\u0153' to 0x9C.toByte(), // œ
+            '\u017E' to 0x9E.toByte(), // ž
+            '\u0178' to 0x9F.toByte()  // Ÿ
+        )
+
+        internal fun decodeEmailPartBytes(
+            bytes: ByteArray,
+            contentType: String?,
+            isHtml: Boolean = false
+        ): String {
+            if (bytes.isEmpty()) return ""
+
+            // UTF-8 BOM
+            if (bytes.size >= 3 &&
+                bytes[0] == 0xEF.toByte() &&
+                bytes[1] == 0xBB.toByte() &&
+                bytes[2] == 0xBF.toByte()
+            ) {
+                return repairUtf8MojibakeIfNeeded(String(bytes, 3, bytes.size - 3, Charsets.UTF_8))
+            }
+
+            val headerCharsetName = extractCharsetNameFromContentType(contentType)
+            val hasHighBytes = bytes.any { (it.toInt() and 0x80) != 0 }
+            if (!hasHighBytes) {
+                return String(bytes, Charsets.UTF_8)
+            }
+
+            val strictUtf8 = tryDecodeStrictUtf8(bytes)
+            val metaCharsetName = if (isHtml ||
+                contentType?.contains("html", ignoreCase = true) == true ||
+                looksLikeHtml(bytes)
+            ) {
+                extractCharsetNameFromHtmlMeta(bytes)
+            } else null
+
+            // Если заголовок отсутствует или указывает на однобайтовую латиницу (ISO-8859-1 / US-ASCII / CP1252),
+            // но байты являются валидным UTF-8 с кириллицей (или заголовок отсутствует и байты валидный UTF-8) —
+            // приоритетно декодируем как UTF-8.
+            val isHeaderMissing = headerCharsetName.isNullOrBlank()
+            val isHeaderLatinOrAscii = isLatin1OrAsciiCharset(headerCharsetName)
+
+            if (strictUtf8 != null) {
+                if (isHeaderMissing && metaCharsetName.isNullOrBlank()) {
+                    return repairUtf8MojibakeIfNeeded(strictUtf8)
+                }
+                if (isHeaderMissing && isLatin1OrAsciiCharset(metaCharsetName) && containsCyrillic(strictUtf8)) {
+                    return repairUtf8MojibakeIfNeeded(strictUtf8)
+                }
+                if (isHeaderLatinOrAscii && (containsCyrillic(strictUtf8) || isAsciiCharset(headerCharsetName))) {
+                    return repairUtf8MojibakeIfNeeded(strictUtf8)
                 }
             }
-        } catch (_: Exception) {}
-        return Charsets.UTF_8
+
+            val targetCharset = when {
+                !isHeaderMissing && !isHeaderLatinOrAscii -> resolveCharset(headerCharsetName)
+                !metaCharsetName.isNullOrBlank() && !isLatin1OrAsciiCharset(metaCharsetName) -> resolveCharset(metaCharsetName)
+                strictUtf8 != null -> Charsets.UTF_8
+                !isHeaderMissing -> resolveCharset(headerCharsetName)
+                else -> Charset.forName("windows-1251")
+            }
+
+            val decoded = String(bytes, targetCharset)
+            return repairUtf8MojibakeIfNeeded(decoded)
+        }
+
+        internal fun repairUtf8MojibakeIfNeeded(text: String): String {
+            if (text.isEmpty() || containsCyrillic(text)) return text
+            // Характерные первые байты кириллицы в UTF-8 (0xD0 = 'Ð', 0xD1 = 'Ñ')
+            if (!text.contains('Ð') && !text.contains('Ñ')) return text
+
+            val outBytes = ByteArray(text.length)
+            for (i in text.indices) {
+                val ch = text[i]
+                val code = ch.code
+                outBytes[i] = when {
+                    code <= 0xFF -> code.toByte()
+                    else -> CP1252_EXTRA_CHARS[ch] ?: return text
+                }
+            }
+
+            val repaired = tryDecodeStrictUtf8(outBytes) ?: return text
+            return if (containsCyrillic(repaired)) repaired else text
+        }
+
+        private fun tryDecodeStrictUtf8(bytes: ByteArray): String? {
+            return try {
+                val decoder = Charsets.UTF_8.newDecoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT)
+                decoder.decode(ByteBuffer.wrap(bytes)).toString()
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        private fun containsCyrillic(text: String): Boolean {
+            for (ch in text) {
+                if (ch in '\u0400'..'\u04FF') return true
+            }
+            return false
+        }
+
+        private fun looksLikeHtml(bytes: ByteArray): Boolean {
+            val len = bytes.size.coerceAtMost(512)
+            val prefix = String(bytes, 0, len, Charsets.ISO_8859_1).lowercase()
+            return prefix.contains("<html") || prefix.contains("<meta") || prefix.contains("<!doctype")
+        }
+
+        private fun extractCharsetNameFromContentType(rawContentType: String?): String? {
+            if (rawContentType.isNullOrBlank()) return null
+            val ct = try { javax.mail.internet.ContentType(rawContentType) } catch (_: Exception) { null }
+            val raw = ct?.getParameter("charset")
+                ?: Regex("""charset\s*=\s*["']?([^;"'\s]+)""", RegexOption.IGNORE_CASE)
+                    .find(rawContentType)?.groupValues?.getOrNull(1)
+            return raw?.trim()?.removeSurrounding("\"")?.removeSurrounding("'")?.trimEnd(';', ' ')?.takeIf { it.isNotBlank() }
+        }
+
+        private fun extractCharsetNameFromHtmlMeta(bytes: ByteArray): String? {
+            val len = bytes.size.coerceAtMost(4096)
+            val head = String(bytes, 0, len, Charsets.ISO_8859_1)
+            val metaCharset = Regex("""<meta\b[^>]*\bcharset\s*=\s*["']?\s*([a-zA-Z0-9._-]+)""", RegexOption.IGNORE_CASE)
+                .find(head)?.groupValues?.getOrNull(1)
+            if (!metaCharset.isNullOrBlank()) return metaCharset.trim()
+
+            val httpEquiv = Regex("""<meta\b[^>]*http-equiv\s*=\s*["']?content-type["']?[^>]*content\s*=\s*["'][^"']*charset\s*=\s*([a-zA-Z0-9._-]+)""", RegexOption.IGNORE_CASE)
+                .find(head)?.groupValues?.getOrNull(1)
+            return httpEquiv?.trim()?.takeIf { it.isNotBlank() }
+        }
+
+        private fun isAsciiCharset(name: String?): Boolean {
+            val norm = name?.trim()?.lowercase()?.replace("_", "-") ?: return false
+            return norm == "us-ascii" || norm == "ascii" || norm == "ansi-x3.4-1968"
+        }
+
+        private fun isLatin1OrAsciiCharset(name: String?): Boolean {
+            val norm = name?.trim()?.lowercase()?.replace("_", "-") ?: return false
+            return norm == "iso-8859-1" ||
+                norm == "iso8859-1" ||
+                norm == "latin1" ||
+                norm == "latin-1" ||
+                norm == "8859-1" ||
+                norm == "windows-1252" ||
+                norm == "cp1252" ||
+                isAsciiCharset(norm)
+        }
+
+        private fun resolveCharset(name: String?): Charset {
+            if (name.isNullOrBlank()) return Charsets.UTF_8
+            val clean = name.trim()
+            return try {
+                Charset.forName(clean)
+            } catch (_: Exception) {
+                try {
+                    Charset.forName(clean.replace("-", ""))
+                } catch (_: Exception) {
+                    Charsets.UTF_8
+                }
+            }
+        }
     }
 
     private fun extractSnippet(msg: Message): String {

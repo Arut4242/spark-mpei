@@ -91,6 +91,22 @@ class BarsWebClient(
 
     private val httpCache = java.util.concurrent.ConcurrentHashMap<String, CachedHtml>()
 
+    fun clearCache() {
+        httpCache.clear()
+    }
+
+    internal fun cacheSize(): Int = httpCache.size
+
+    private fun putCachedHtml(url: String, entry: CachedHtml) {
+        if (httpCache.size >= MAX_CACHE_ENTRIES && !httpCache.containsKey(url)) {
+            val oldestKey = httpCache.entries.minByOrNull { it.value.timestamp }?.key
+            if (oldestKey != null) {
+                httpCache.remove(oldestKey)
+            }
+        }
+        httpCache[url] = entry
+    }
+
     suspend fun fetchHtml(url: String = BARS_BASE_URL): Result<String> = withContext(Dispatchers.IO) {
         val parsedUri = url.toHttpUrlOrNull()
         if (parsedUri == null || !parsedUri.isHttps || !parsedUri.host.equals(allowedHost, ignoreCase = true)) {
@@ -142,7 +158,25 @@ class BarsWebClient(
                         return@withContext Result.failure(IOException("Ошибка сервера БАРС: ${response.code}"))
                     }
 
-                    val body = response.body?.string().orEmpty()
+                    val bodyStream = response.body ?: return@withContext Result.failure(IOException("Пустой ответ БАРС"))
+                    if (bodyStream.contentLength() > MAX_HTML_RESPONSE_BYTES) {
+                        return@withContext Result.failure(IOException("Ответ сервера БАРС превышает лимит 10 МБ"))
+                    }
+                    val bodyBytes = bodyStream.byteStream().use { input ->
+                        val out = java.io.ByteArrayOutputStream()
+                        val buf = ByteArray(8192)
+                        while (true) {
+                            val read = input.read(buf)
+                            if (read < 0) break
+                            if (out.size() + read > MAX_HTML_RESPONSE_BYTES) {
+                                throw IOException("Ответ сервера БАРС превышает лимит 10 МБ")
+                            }
+                            out.write(buf, 0, read)
+                        }
+                        out.toByteArray()
+                    }
+                    val bodyCharset = bodyStream.contentType()?.charset(Charsets.UTF_8) ?: Charsets.UTF_8
+                    val body = String(bodyBytes, bodyCharset)
                     AppLogger.i("BARS_WEB", "fetchHtml body received: len=${body.length}")
 
                     // Check if redirected to login page
@@ -154,7 +188,7 @@ class BarsWebClient(
                     // Сохраняем заголовки кэширования при их наличии в ответе сервера
                     val lastModified = response.header("Last-Modified")
                     val etag = response.header("ETag")
-                    httpCache[url] = CachedHtml(body, lastModified, etag, System.currentTimeMillis())
+                    putCachedHtml(url, CachedHtml(body, lastModified, etag, System.currentTimeMillis()))
 
                     return@withContext Result.success(body)
                 }
@@ -280,6 +314,8 @@ class BarsWebClient(
     companion object {
         const val BARS_HOST = "bars.mpei.ru"
         const val BARS_BASE_URL = "https://$BARS_HOST/bars_web/"
+        const val MAX_HTML_RESPONSE_BYTES = 10 * 1024 * 1024 // 10 МБ
+        const val MAX_CACHE_ENTRIES = 30
 
         /**
          * Парсит строку cookies ("k1=v1; k2=v2") в структурированные Cookie объекты OkHttp с доменной привязкой.
@@ -356,6 +392,7 @@ class BarsWebClient(
                 val oldId = sessionStorage.barsStudentId
                 if (!oldId.isNullOrBlank() && oldId != id) {
                     ru.mpei.assistant.util.AppLogger.w("BARS_WEB", "Detected studentId change: $oldId -> $id")
+                    clearCache()
                 }
                 sessionStorage.barsStudentId = id
                 if (sessionStorage.barsStudentUrl.isNullOrBlank()) {
@@ -376,6 +413,7 @@ class BarsWebClient(
                 val oldId = sessionStorage.barsStudentId
                 if (!oldId.isNullOrBlank() && oldId != id) {
                     ru.mpei.assistant.util.AppLogger.w("BARS_WEB", "Detected studentId change: $oldId -> $id")
+                    clearCache()
                 }
                 sessionStorage.barsStudentId = id
                 if (sessionStorage.barsStudentUrl.isNullOrBlank()) {

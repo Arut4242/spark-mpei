@@ -79,6 +79,10 @@ open class SessionStorage internal constructor(
         get() = sharedPreferences.getString(KEY_APP_THEME_MODE, THEME_SYSTEM) ?: THEME_SYSTEM
         set(value) = sharedPreferences.edit().putString(KEY_APP_THEME_MODE, value).apply()
 
+    var isSnowAnimationEnabled: Boolean
+        get() = sharedPreferences.getBoolean(KEY_SNOW_ANIMATION_ENABLED, true)
+        set(value) = sharedPreferences.edit().putBoolean(KEY_SNOW_ANIMATION_ENABLED, value).apply()
+
     var osepLogin: String?
         get() = sharedPreferences.getString(KEY_OSEP_LOGIN, null)
         set(value) = sharedPreferences.edit().putString(KEY_OSEP_LOGIN, value).apply()
@@ -230,6 +234,9 @@ open class SessionStorage internal constructor(
             .apply()
     }
 
+    fun hasDatabasePassphrase(): Boolean =
+        !sharedPreferences.getString(KEY_DATABASE_PASSPHRASE, null).isNullOrBlank()
+
     /**
      * Возвращает или безопасно генерирует криптографический ключ для шифрования SQLite базы данных (SQLCipher).
      * Сам 32-байтный ключ хранится в защищённом аппаратном хранилище EncryptedSharedPreferences (Android Keystore AES-256).
@@ -259,6 +266,7 @@ open class SessionStorage internal constructor(
                 createEncryptedPrefs(context, masterKey)
             } catch (e: Exception) {
                 ru.mpei.assistant.util.AppLogger.e("SessionStorage", "Ошибка инициализации EncryptedSharedPreferences, сброс повреждённого хранилища", e)
+                deleteEncryptedDatabaseFiles(context)
                 try {
                     if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.N) {
                         context.deleteSharedPreferences(PREFS_FILENAME)
@@ -281,6 +289,22 @@ open class SessionStorage internal constructor(
             } catch (_: Exception) {}
 
             return prefs
+        }
+
+        private fun deleteEncryptedDatabaseFiles(context: Context) {
+            try {
+                val dbFile = context.getDatabasePath("mpei_assistant.db")
+                listOf(
+                    dbFile,
+                    java.io.File(dbFile.path + "-wal"),
+                    java.io.File(dbFile.path + "-shm"),
+                    java.io.File(dbFile.path + "-journal")
+                ).forEach { file ->
+                    try {
+                        if (file.exists()) file.delete()
+                    } catch (_: Exception) {}
+                }
+            } catch (_: Exception) {}
         }
 
         private fun createEncryptedPrefs(context: Context, masterKey: MasterKey): SharedPreferences {
@@ -322,6 +346,7 @@ open class SessionStorage internal constructor(
         private const val KEY_LAST_EMAIL_NEWEST_UID = "key_last_email_newest_uid"
         private const val KEY_LAST_EMAIL_UNREAD_COUNT = "key_last_email_unread_count"
         private const val KEY_APP_THEME_MODE = "key_app_theme_mode"
+        private const val KEY_SNOW_ANIMATION_ENABLED = "key_snow_animation_enabled"
         const val THEME_SYSTEM = "SYSTEM"
         const val THEME_LIGHT = "LIGHT"
         const val THEME_DARK = "DARK"

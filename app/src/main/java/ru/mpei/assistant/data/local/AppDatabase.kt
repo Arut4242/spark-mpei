@@ -18,7 +18,7 @@ import java.io.FileInputStream
 
 @Database(
     entities = [BarsSubject::class, Lesson::class, SubjectAbsence::class, EmailMessage::class, LessonNote::class],
-    version = 8,
+    version = 9,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -115,6 +115,14 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_8_9 = object : Migration(8, 9) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `bars_subjects` ADD COLUMN `intermediateGrade` TEXT DEFAULT NULL")
+                db.execSQL("ALTER TABLE `bars_subjects` ADD COLUMN `intermediatePpaJson` TEXT NOT NULL DEFAULT '[]'")
+                db.execSQL("ALTER TABLE `bars_subjects` ADD COLUMN `finalPpaJson` TEXT NOT NULL DEFAULT '[]'")
+            }
+        }
+
         internal fun isPlaintextDatabase(file: File): Boolean {
             if (!file.exists() || file.length() < 16) return false
             return try {
@@ -131,9 +139,10 @@ abstract class AppDatabase : RoomDatabase() {
 
         private fun migratePlaintextToSqlcipher(plaintextDbFile: File, passphrase: ByteArray) {
             AppLogger.i(TAG, "Plaintext database detected. Migrating to SQLCipher AES-256 encryption...")
+            var tempEncryptedFile: File? = null
             try {
                 System.loadLibrary("sqlcipher")
-                val tempEncryptedFile = File(plaintextDbFile.parentFile, "${plaintextDbFile.name}_encrypted_temp")
+                tempEncryptedFile = File(plaintextDbFile.parentFile, "${plaintextDbFile.name}_encrypted_temp")
                 if (tempEncryptedFile.exists()) {
                     tempEncryptedFile.delete()
                 }
@@ -159,16 +168,20 @@ abstract class AppDatabase : RoomDatabase() {
                         AppLogger.i(TAG, "Plaintext database successfully migrated to SQLCipher encrypted format")
                     } else {
                         AppLogger.e(TAG, "Failed to rename temp encrypted DB to original DB name")
+                        tempEncryptedFile.delete()
                     }
                 } else {
                     AppLogger.e(TAG, "Failed to delete old plaintext DB file")
+                    tempEncryptedFile.delete()
                 }
             } catch (e: Throwable) {
                 AppLogger.e(TAG, "Failed to migrate plaintext database to SQLCipher; fallback to fresh recreation", e)
                 try {
+                    tempEncryptedFile?.takeIf { it.exists() }?.delete()
                     plaintextDbFile.delete()
                     File(plaintextDbFile.path + "-wal").delete()
                     File(plaintextDbFile.path + "-shm").delete()
+                    File(plaintextDbFile.path + "-journal").delete()
                 } catch (_: Exception) {}
             }
         }
@@ -178,6 +191,15 @@ abstract class AppDatabase : RoomDatabase() {
                 val appContext = context.applicationContext
                 val dbFile = appContext.getDatabasePath(DATABASE_NAME)
                 val sessionStorage = SessionStorage(appContext)
+                if (dbFile.exists() && !isPlaintextDatabase(dbFile) && !sessionStorage.hasDatabasePassphrase()) {
+                    AppLogger.w(TAG, "Database passphrase missing for existing encrypted DB; resetting DB to prevent crash loop")
+                    try {
+                        dbFile.delete()
+                        File(dbFile.path + "-wal").delete()
+                        File(dbFile.path + "-shm").delete()
+                        File(dbFile.path + "-journal").delete()
+                    } catch (_: Exception) {}
+                }
                 val passphrase = sessionStorage.getOrCreateDatabasePassphrase()
 
                 if (dbFile.exists() && isPlaintextDatabase(dbFile)) {
@@ -193,7 +215,7 @@ abstract class AppDatabase : RoomDatabase() {
                     DATABASE_NAME
                 )
                     .openHelperFactory(factory)
-                    .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8)
+                    .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9)
                     .fallbackToDestructiveMigration(dropAllTables = true)
                     .build()
                 INSTANCE = instance

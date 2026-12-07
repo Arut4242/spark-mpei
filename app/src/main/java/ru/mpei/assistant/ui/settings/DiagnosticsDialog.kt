@@ -137,9 +137,14 @@ fun DiagnosticsDialog(
                         )
 
                         // Email Status
+                        val maskedEmailStatus = if (sessionStorage.isOsepAuthorized) {
+                            "Настроена (${maskDiagnosticLogin(sessionStorage.osepLogin)})"
+                        } else {
+                            "Не настроена"
+                        }
                         StatusRow(
                             label = "Почта ОСЭП:",
-                            value = if (sessionStorage.isOsepAuthorized) "${sessionStorage.osepLogin}" else "Не настроена",
+                            value = maskedEmailStatus,
                             isWarning = false
                         )
                     }
@@ -245,6 +250,19 @@ fun DiagnosticsDialog(
             }
         }
     }
+}
+
+internal fun maskDiagnosticLogin(login: String?): String {
+    val clean = login?.trim().orEmpty()
+    if (clean.isEmpty()) return "***"
+    val localPart = clean.substringBefore('@')
+    val domainPart = if (clean.contains('@')) "@" + clean.substringAfter('@') else ""
+    val maskedLocal = when {
+        localPart.length <= 2 -> localPart.take(1) + "***"
+        localPart.length <= 4 -> localPart.take(1) + "***" + localPart.takeLast(1)
+        else -> localPart.take(2) + "***" + localPart.takeLast(2)
+    }
+    return maskedLocal + domainPart
 }
 
 @Composable

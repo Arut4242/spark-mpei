@@ -79,4 +79,36 @@ class AppLoggerSanitizerTest {
         assertFalse(sanitized.contains("sem=2026-1"))
         assertTrue(sanitized.contains("?[ПАРАМЕТРЫ_СКРЫТЫ]"))
     }
+
+    @Test
+    fun `test ASP_NET_SessionId JSESSIONID CSRF token Authorization Bearer and Cookie headers are masked`() {
+        val sessionLog = "Headers: ASP.NET_SessionId=sessionSecret123; JSESSIONID=javaSecret456; __RequestVerificationToken=csrfTok789"
+        val sanitizedSession = AppLogger.sanitize(sessionLog)
+        assertFalse(sanitizedSession.contains("sessionSecret123"))
+        assertFalse(sanitizedSession.contains("javaSecret456"))
+        assertFalse(sanitizedSession.contains("csrfTok789"))
+        assertTrue(sanitizedSession.contains("ASP.NET_SessionId=[СКРЫТО]"))
+        assertTrue(sanitizedSession.contains("JSESSIONID=[СКРЫТО]"))
+        assertTrue(sanitizedSession.contains("__RequestVerificationToken=[СКРЫТО]"))
+
+        val authLog = "Request Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig"
+        val sanitizedAuth = AppLogger.sanitize(authLog)
+        assertFalse(sanitizedAuth.contains("eyJhbGciOiJIUzI1NiJ9"))
+        assertTrue(sanitizedAuth.contains("Authorization=[СКРЫТО]"))
+
+        val bearerOnly = "Using Bearer my_secret_token_999"
+        val sanitizedBearer = AppLogger.sanitize(bearerOnly)
+        assertFalse(sanitizedBearer.contains("my_secret_token_999"))
+        assertTrue(sanitizedBearer.contains("Bearer [СКРЫТО]"))
+
+        val cookieHeader = "Cookie: .ASPXAUTH=secretCookieVal; theme=dark"
+        val sanitizedCookie = AppLogger.sanitize(cookieHeader)
+        assertFalse(sanitizedCookie.contains("secretCookieVal"))
+        assertTrue(sanitizedCookie.contains("Cookie=[СКРЫТО]"))
+
+        val setCookieHeader = "Set-Cookie: session=abcXYZ; HttpOnly; Secure"
+        val sanitizedSetCookie = AppLogger.sanitize(setCookieHeader)
+        assertFalse(sanitizedSetCookie.contains("abcXYZ"))
+        assertTrue(sanitizedSetCookie.contains("Set-Cookie=[СКРЫТО]"))
+    }
 }
