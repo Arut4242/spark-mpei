@@ -7,6 +7,7 @@ import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import ru.mpei.assistant.data.model.bars.BarsSubject
 import ru.mpei.assistant.data.model.bars.ControlMeasure
+import ru.mpei.assistant.data.model.bars.KmRetakeEntry
 import java.util.UUID
 
 object BarsHtmlParser {
@@ -33,7 +34,7 @@ object BarsHtmlParser {
                 val kmResult = if (table != null) {
                     parseKmTable(table)
                 } else {
-                    KmTableResult(emptyList(), null, null, null, null, null)
+                    KmTableResult(emptyList(), null, null, null, null, null, null, emptyList(), emptyList())
                 }
 
                 val stableSem = semesterName.trim()
@@ -53,7 +54,10 @@ object BarsHtmlParser {
                     controlWeek2 = kmResult.week2,
                     controlWeek3 = kmResult.week3,
                     finalGrade = kmResult.finalGrade,
-                    semester = semesterName
+                    semester = semesterName,
+                    intermediateGrade = kmResult.intermediateGrade,
+                    intermediatePpaJson = json.encodeToString(kmResult.intermediatePpa),
+                    finalPpaJson = json.encodeToString(kmResult.finalPpa)
                 )
                 subjectsList.add(subject)
             }
@@ -83,7 +87,10 @@ object BarsHtmlParser {
                     controlWeek2 = kmResult.week2,
                     controlWeek3 = kmResult.week3,
                     finalGrade = kmResult.finalGrade,
-                    semester = semesterName
+                    semester = semesterName,
+                    intermediateGrade = kmResult.intermediateGrade,
+                    intermediatePpaJson = json.encodeToString(kmResult.intermediatePpa),
+                    finalPpaJson = json.encodeToString(kmResult.finalPpa)
                 )
                 subjectsList.add(subject)
             }
@@ -160,8 +167,38 @@ object BarsHtmlParser {
         val week1: String?,
         val week2: String?,
         val week3: String?,
-        val finalGrade: String?
+        val finalGrade: String?,
+        val intermediateGrade: String? = null,
+        val intermediatePpa: List<String> = emptyList(),
+        val finalPpa: List<String> = emptyList()
     )
+
+    private fun extractPrimaryCellText(cell: Element?): String {
+        if (cell == null) return ""
+        val cloned = cell.clone()
+        cloned.select("span.km-retaken, span.km-not-taken, span.sem-ppa").remove()
+        return cloned.text().replace(Regex("\\s+"), " ").trim()
+    }
+
+    private fun parseAttemptEntry(rawSpanText: String): KmRetakeEntry? {
+        val cleanRaw = rawSpanText.replace(Regex("\\s+"), " ").trim()
+        if (cleanRaw.isBlank()) return null
+
+        val valuePart = cleanRaw.substringAfter(':', cleanRaw).trim()
+        val match = Regex("""^(\d+(?:[.,]\d+)?)\s*(?:\(([^)]+)\))?""").find(valuePart)
+            ?: Regex("""(\d+(?:[.,]\d+)?)\s*(?:\(([^)]+)\))?""").find(valuePart)
+            ?: return null
+
+        val grade = match.groupValues.getOrNull(1)?.replace(',', '.')?.trim().orEmpty()
+        if (grade.isBlank()) return null
+        val date = match.groupValues.getOrNull(2)?.trim()?.takeIf { it.isNotBlank() }
+
+        return KmRetakeEntry(
+            grade = grade,
+            dateReceived = date,
+            rawText = cleanRaw
+        )
+    }
 
     private fun parseKmTable(table: Element): KmTableResult {
         val measures = mutableListOf<ControlMeasure>()
@@ -169,7 +206,10 @@ object BarsHtmlParser {
         var week1: String? = null
         var week2: String? = null
         var week3: String? = null
+        var intermediateGrade: String? = null
+        val intermediatePpa = mutableListOf<String>()
         var finalGrade: String? = null
+        val finalPpa = mutableListOf<String>()
 
         val rows = table.select("tr")
         for (row in rows) {
@@ -180,19 +220,32 @@ object BarsHtmlParser {
 
             when {
                 firstColText.contains("Балл текущего контроля", ignoreCase = true) -> {
-                    currentScore = cols.lastOrNull()?.text()?.trim()
+                    currentScore = cols.lastOrNull()?.text()?.trim()?.replace(',', '.')?.takeIf { it.isNotBlank() }
                 }
                 firstColText.contains("Контрольная неделя №1", ignoreCase = true) -> {
-                    week1 = cols.lastOrNull()?.text()?.trim()
+                    week1 = cols.lastOrNull()?.text()?.trim()?.replace(',', '.')?.takeIf { it.isNotBlank() }
                 }
                 firstColText.contains("Контрольная неделя №2", ignoreCase = true) -> {
-                    week2 = cols.lastOrNull()?.text()?.trim()
+                    week2 = cols.lastOrNull()?.text()?.trim()?.replace(',', '.')?.takeIf { it.isNotBlank() }
                 }
                 firstColText.contains("Контрольная неделя №3", ignoreCase = true) -> {
-                    week3 = cols.lastOrNull()?.text()?.trim()
+                    week3 = cols.lastOrNull()?.text()?.trim()?.replace(',', '.')?.takeIf { it.isNotBlank() }
+                }
+                firstColText.contains("Промежуточная аттестация", ignoreCase = true) -> {
+                    val attCol = cols.lastOrNull()
+                    intermediateGrade = extractPrimaryCellText(attCol).ifBlank { null }
+                    attCol?.select("span.sem-ppa")?.forEach { span ->
+                        val text = span.text().replace(Regex("\\s+"), " ").trim()
+                        if (text.isNotBlank()) intermediatePpa.add(text)
+                    }
                 }
                 firstColText.contains("Итоговая оценка", ignoreCase = true) -> {
-                    finalGrade = cols.lastOrNull()?.text()?.trim()
+                    val finalCol = cols.lastOrNull()
+                    finalGrade = extractPrimaryCellText(finalCol).ifBlank { null }
+                    finalCol?.select("span.sem-ppa")?.forEach { span ->
+                        val text = span.text().replace(Regex("\\s+"), " ").trim()
+                        if (text.isNotBlank()) finalPpa.add(text)
+                    }
                 }
                 // Check if row is a Control Measure (e.g., "1. Контрольное задание 1")
                 firstColText.matches(Regex("""^\d+\..*""")) -> {
@@ -202,22 +255,31 @@ object BarsHtmlParser {
                     val period = cols.getOrNull(2)?.text()?.trim() ?: ""
 
                     val gradeCol = cols.getOrNull(3)
-                    val gradeText = gradeCol?.text()?.trim() ?: ""
+                    val gradeText = extractPrimaryCellText(gradeCol)
 
                     var gradeVal: String? = null
                     var dateVal: String? = null
 
                     if (gradeText.isNotBlank()) {
-                        val match = Regex("""^(\d+)\s*(?:\((.*?)\))?""").find(gradeText)
+                        val match = Regex("""^(\d+(?:[.,]\d+)?)\s*(?:\((.*?)\))?""").find(gradeText)
                         if (match != null) {
-                            gradeVal = match.groupValues.getOrNull(1)
-                            dateVal = match.groupValues.getOrNull(2)
+                            gradeVal = match.groupValues.getOrNull(1)?.replace(',', '.')
+                            dateVal = match.groupValues.getOrNull(2)?.trim()?.takeIf { it.isNotBlank() }
                         } else {
                             gradeVal = gradeText
                         }
                     }
 
+                    val retakenAttempts = gradeCol?.select("span.km-retaken")
+                        ?.mapNotNull { parseAttemptEntry(it.text()) }
+                        .orEmpty()
+
+                    val notTakenAttempts = gradeCol?.select("span.km-not-taken")
+                        ?.mapNotNull { parseAttemptEntry(it.text()) }
+                        .orEmpty()
+
                     val isDebt = gradeVal == "2" ||
+                            gradeVal == "0" ||
                             row.attr("class").contains("danger", ignoreCase = true) ||
                             gradeCol?.attr("style")?.contains("red", ignoreCase = true) == true ||
                             row.attr("style").contains("#f", ignoreCase = true)
@@ -230,13 +292,25 @@ object BarsHtmlParser {
                             period = period,
                             grade = gradeVal,
                             dateReceived = dateVal,
-                            isDebt = isDebt
+                            isDebt = isDebt,
+                            retakenAttempts = retakenAttempts,
+                            notTakenAttempts = notTakenAttempts
                         )
                     )
                 }
             }
         }
 
-        return KmTableResult(measures, currentScore, week1, week2, week3, finalGrade)
+        return KmTableResult(
+            measures = measures,
+            currentScore = currentScore,
+            week1 = week1,
+            week2 = week2,
+            week3 = week3,
+            finalGrade = finalGrade,
+            intermediateGrade = intermediateGrade,
+            intermediatePpa = intermediatePpa,
+            finalPpa = finalPpa
+        )
     }
 }

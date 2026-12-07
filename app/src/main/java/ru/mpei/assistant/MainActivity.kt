@@ -24,10 +24,12 @@ import ru.mpei.assistant.data.repository.ScheduleRepository
 import ru.mpei.assistant.data.repository.UpdateRepository
 import ru.mpei.assistant.ui.navigation.MainScreen
 import ru.mpei.assistant.ui.theme.MpeiTheme
+import ru.mpei.assistant.worker.NotificationDeepLink
+import ru.mpei.assistant.worker.NotificationHelper
 
 class MainActivity : ComponentActivity() {
 
-    private val targetRoute = mutableStateOf<String?>(null)
+    private val pendingDeepLink = mutableStateOf<NotificationDeepLink?>(null)
 
     private val requestNotificationPermission =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { _ ->
@@ -36,7 +38,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        targetRoute.value = intent?.getStringExtra("navigate_to")
+        if (savedInstanceState == null) {
+            pendingDeepLink.value = NotificationHelper.parseDeepLink(intent)
+            NotificationHelper.clearDeepLinkExtras(intent)
+        }
 
         // Initialize logging and diagnostics
         ru.mpei.assistant.util.AppLogger.init(applicationContext)
@@ -92,6 +97,7 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             var currentThemeMode by remember { mutableStateOf(sessionStorage.appThemeMode) }
+            var isSnowEnabled by remember { mutableStateOf(sessionStorage.isSnowAnimationEnabled) }
            MpeiTheme(
                     themeMode = currentThemeMode,
                     window = this@MainActivity.window
@@ -103,12 +109,17 @@ class MainActivity : ComponentActivity() {
                     emailRepository = emailRepository,
                     updateRepository = updateRepository,
                     sessionStorage = sessionStorage,
-                    targetRoute = targetRoute.value,
-                    onRouteHandled = { targetRoute.value = null },
+                    deepLink = pendingDeepLink.value,
+                    onDeepLinkHandled = { pendingDeepLink.value = null },
                     currentThemeMode = currentThemeMode,
                     onThemeModeChanged = { newMode ->
                         sessionStorage.appThemeMode = newMode
                         currentThemeMode = newMode
+                    },
+                    isSnowEnabled = isSnowEnabled,
+                    onSnowEnabledChanged = { enabled ->
+                        sessionStorage.isSnowAnimationEnabled = enabled
+                        isSnowEnabled = enabled
                     }
                 )
             }
@@ -118,8 +129,9 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        intent.getStringExtra("navigate_to")?.let { route ->
-            targetRoute.value = route
+        NotificationHelper.parseDeepLink(intent)?.let { deepLink ->
+            pendingDeepLink.value = deepLink
+            NotificationHelper.clearDeepLinkExtras(intent)
         }
     }
 }

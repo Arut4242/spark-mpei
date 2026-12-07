@@ -140,7 +140,9 @@ class BarsCheckWorker(
                                     context = context,
                                     id = key.hashCode(),
                                     title = "Новая оценка: ${newSub.name}",
-                                    text = "${measure.name}: получена оценка ${measure.grade}"
+                                    text = "${measure.name}: получена оценка ${measure.grade}",
+                                    subjectName = newSub.name,
+                                    measureName = measure.name
                                 )
                             }
                         }

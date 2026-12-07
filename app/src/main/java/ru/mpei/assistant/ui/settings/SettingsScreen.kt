@@ -49,6 +49,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import ru.mpei.assistant.ui.theme.AppleTopMenuShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -57,7 +58,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import ru.mpei.assistant.ui.common.TopBarFadeScrim
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -114,54 +118,35 @@ fun SettingsScreen(
     updateRepository: UpdateRepository? = null,
     onShowUpdateDialog: (UpdateState) -> Unit = {},
     currentThemeMode: String = SessionStorage.THEME_SYSTEM,
-    onThemeModeChanged: (String) -> Unit = {}
+    onThemeModeChanged: (String) -> Unit = {},
+    isSnowEnabled: Boolean = sessionStorage.isSnowAnimationEnabled,
+    onSnowEnabledChanged: (Boolean) -> Unit = { sessionStorage.isSnowAnimationEnabled = it }
 ) {
     var showDiagnosticsDialog by remember { mutableStateOf(false) }
 
     Scaffold(
-        contentWindowInsets = WindowInsets(0, 0, 0, 0),
-        topBar = {
-            Surface(
-                shape = RoundedCornerShape(22.dp),
-                color = MaterialTheme.colorScheme.surface,
-                shadowElevation = 4.dp,
-                border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .windowInsetsPadding(WindowInsets.statusBars)
-                    .padding(horizontal = 12.dp, vertical = 4.dp)
-            ) {
-                TopAppBar(
-                    windowInsets = WindowInsets(0, 0, 0, 0),
-                    colors = TopAppBarDefaults.topAppBarColors(
-                        containerColor = Color.Transparent
-                    ),
-                    title = { Text("Настройки") },
-                    actions = {
-                        IconButton(onClick = { showDiagnosticsDialog = true }) {
-                            Icon(
-                                Icons.Default.BugReport,
-                                contentDescription = "Диагностика и логи",
-                                tint = MaterialTheme.colorScheme.primary
-                            )
-                        }
-                    }
-                )
-            }
+        contentWindowInsets = WindowInsets(0, 0, 0, 0)
+    ) { _ ->
+        val density = LocalDensity.current
+        val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+        var headerHeightPx by remember { mutableIntStateOf(0) }
+        val topOverlayPadding = if (headerHeightPx > 0) {
+            with(density) { headerHeightPx.toDp() }
+        } else {
+            92.dp
         }
-    ) { innerPadding ->
-        LazyColumn(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding),
-            contentPadding = PaddingValues(
-                start = 16.dp,
-                end = 16.dp,
-                top = 8.dp,
-                bottom = 100.dp + WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
-            ),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
+
+        Box(modifier = Modifier.fillMaxSize()) {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(
+                    start = 16.dp,
+                    end = 16.dp,
+                    top = topOverlayPadding + 4.dp,
+                    bottom = 100.dp + navBarBottom
+                ),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
             item(
                 key = KEY_HEADER_APPEARANCE,
                 contentType = CONTENT_TYPE_HEADER
@@ -179,6 +164,8 @@ fun SettingsScreen(
                 AppearanceSettingsCard(
                     currentThemeMode = currentThemeMode,
                     onThemeModeChanged = onThemeModeChanged,
+                    isSnowEnabled = isSnowEnabled,
+                    onSnowEnabledChanged = onSnowEnabledChanged,
                     modifier = Modifier.animateItem()
                 )
             }
@@ -296,6 +283,52 @@ fun SettingsScreen(
                 )
             }
         }
+
+            // Плавное верхнее затухание под плавающей шапкой
+            TopBarFadeScrim(
+                height = topOverlayPadding + 18.dp,
+                modifier = Modifier.align(Alignment.TopCenter)
+            )
+
+            // Верхняя плавающая шапка на прозрачном фоне
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .background(Color.Transparent)
+                    .onSizeChanged { size ->
+                        headerHeightPx = size.height
+                    }
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(22.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    shadowElevation = 4.dp,
+                    border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .windowInsetsPadding(WindowInsets.statusBars)
+                        .padding(horizontal = 12.dp, vertical = 4.dp)
+                ) {
+                    TopAppBar(
+                        windowInsets = WindowInsets(0, 0, 0, 0),
+                        colors = TopAppBarDefaults.topAppBarColors(
+                            containerColor = Color.Transparent
+                        ),
+                        title = { Text("Настройки") },
+                        actions = {
+                            IconButton(onClick = { showDiagnosticsDialog = true }) {
+                                Icon(
+                                    Icons.Default.BugReport,
+                                    contentDescription = "Диагностика и логи",
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        }
+                    )
+                }
+            }
+        }
     }
 
     if (showDiagnosticsDialog) {
@@ -324,6 +357,8 @@ fun SettingsSectionHeader(
 fun AppearanceSettingsCard(
     currentThemeMode: String,
     onThemeModeChanged: (String) -> Unit,
+    isSnowEnabled: Boolean = true,
+    onSnowEnabledChanged: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     Card(
@@ -402,6 +437,29 @@ fun AppearanceSettingsCard(
                         }
                     }
                 }
+            }
+
+            HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Анимация снега",
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = "Сезонный снегопад поверх интерфейса (15 ноября – 15 февраля)",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Switch(
+                    checked = isSnowEnabled,
+                    onCheckedChange = onSnowEnabledChanged
+                )
             }
         }
     }

@@ -101,6 +101,7 @@ class BarsRepository(
         }
         if (!extractedId.isNullOrBlank() && !previousId.isNullOrBlank() && extractedId != previousId) {
             ru.mpei.assistant.util.AppLogger.w("BARS_REPO", "Student profile switched ($previousId -> $extractedId). Purging old academic cache.")
+            barsWebClient.clearCache()
             try {
                 barsDao.clearAll()
                 absenceDao?.clearAll()
@@ -135,6 +136,7 @@ class BarsRepository(
         }
 
         sessionStorage.clearSession()
+        barsWebClient.clearCache()
 
         try {
             barsDao.clearAll()
@@ -491,7 +493,8 @@ class AbsenceRepository(
                                 id = (subjectName.hashCode() and 0x7FFFFFFF) + 2000,
                                 title = notifData.title,
                                 text = notifData.text,
-                                isWarning = notifData.isWarning
+                                isWarning = notifData.isWarning,
+                                subjectName = subjectName
                             )
                         }
                     }

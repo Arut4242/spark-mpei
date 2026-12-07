@@ -13,6 +13,8 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -20,6 +22,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
@@ -35,7 +38,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.DateRange
 import androidx.compose.material.icons.filled.Email
-import androidx.compose.material.icons.filled.EventBusy
 import androidx.compose.material.icons.filled.School
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Groups
@@ -47,6 +49,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -58,10 +61,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -83,8 +91,11 @@ import ru.mpei.assistant.data.repository.BarsRepository
 import ru.mpei.assistant.data.repository.EmailRepository
 import ru.mpei.assistant.data.repository.ScheduleRepository
 import ru.mpei.assistant.data.repository.UpdateRepository
-import ru.mpei.assistant.ui.absences.AbsencesScreen
 import ru.mpei.assistant.ui.bars.BarsScreen
+import ru.mpei.assistant.ui.common.SeasonalSnowOverlay
+import ru.mpei.assistant.ui.common.SnowDockBounds
+import ru.mpei.assistant.ui.common.SnowOverlayController
+import ru.mpei.assistant.ui.common.isWinterSnowSeason
 import ru.mpei.assistant.ui.email.EmailScreen
 import ru.mpei.assistant.ui.headman.HeadmanScreen
 import ru.mpei.assistant.ui.schedule.ScheduleScreen
@@ -92,6 +103,7 @@ import ru.mpei.assistant.ui.settings.SettingsScreen
 import ru.mpei.assistant.ui.theme.AppleBlue
 import ru.mpei.assistant.ui.theme.AppleBottomBarShape
 import ru.mpei.assistant.ui.update.UpdateDialog
+import ru.mpei.assistant.worker.NotificationDeepLink
 import java.io.File
 
 @Immutable
@@ -100,7 +112,6 @@ sealed class Screen(val route: String, val title: String, val icon: ImageVector)
     data object Bars : Screen("bars", "БАРС", Icons.Default.School)
     data object Headman : Screen("headman", "Староста", Icons.Default.Groups)
     data object Email : Screen("email", "Почта", Icons.Default.Email)
-    data object Absences : Screen("absences", "Пропуски", Icons.Default.EventBusy)
     data object Settings : Screen("settings", "Настройки", Icons.Default.Settings)
 }
 
@@ -108,7 +119,6 @@ val NAVIGATION_ITEMS: List<Screen> = listOf(
     Screen.Schedule,
     Screen.Bars,
     Screen.Email,
-    Screen.Absences,
     Screen.Settings
 )
 
@@ -120,10 +130,12 @@ fun MainScreen(
     emailRepository: EmailRepository,
     updateRepository: UpdateRepository,
     sessionStorage: SessionStorage,
-    targetRoute: String? = null,
-    onRouteHandled: () -> Unit = {},
+    deepLink: NotificationDeepLink? = null,
+    onDeepLinkHandled: () -> Unit = {},
     currentThemeMode: String = SessionStorage.THEME_SYSTEM,
-    onThemeModeChanged: (String) -> Unit = {}
+    onThemeModeChanged: (String) -> Unit = {},
+    isSnowEnabled: Boolean = sessionStorage.isSnowAnimationEnabled,
+    onSnowEnabledChanged: (Boolean) -> Unit = { sessionStorage.isSnowAnimationEnabled = it }
 ) {
     val navController = rememberNavController()
     val navBackStackEntry by navController.currentBackStackEntryAsState()
@@ -186,10 +198,62 @@ fun MainScreen(
         }
     }
 
-    LaunchedEffect(targetRoute) {
-        if (!targetRoute.isNullOrBlank()) {
-            onNavigateToDestination(targetRoute)
-            onRouteHandled()
+    var pendingBarsDeepLink by remember { mutableStateOf<NotificationDeepLink?>(null) }
+    var pendingEmailDeepLinkId by remember { mutableStateOf<Long?>(null) }
+
+    LaunchedEffect(deepLink?.eventId) {
+        val target = deepLink ?: return@LaunchedEffect
+        when (target.route) {
+            Screen.Bars.route -> {
+                pendingBarsDeepLink = target
+                onNavigateToDestination(Screen.Bars.route)
+            }
+            Screen.Email.route -> {
+                pendingEmailDeepLinkId = target.emailId
+                onNavigateToDestination(Screen.Email.route)
+            }
+            else -> {
+                onNavigateToDestination(target.route)
+            }
+        }
+        onDeepLinkHandled()
+    }
+
+    val isWinterSeason = remember { isWinterSnowSeason() }
+    val showSnowOverlay = isSnowEnabled && isWinterSeason
+    val snowController = remember { SnowOverlayController() }
+    val densityPx = LocalDensity.current.density
+    val dockTracker = remember {
+        object {
+            var rootCoords: LayoutCoordinates? = null
+            var dockCoords: LayoutCoordinates? = null
+        }
+    }
+
+    fun syncDockBounds() {
+        val root = dockTracker.rootCoords
+        val dock = dockTracker.dockCoords
+        if (root != null && dock != null && root.isAttached && dock.isAttached) {
+            val pos = root.localPositionOf(dock, Offset.Zero)
+            val sz = dock.size
+            val bounds = SnowDockBounds(
+                left = pos.x,
+                top = pos.y,
+                right = pos.x + sz.width.toFloat(),
+                bottom = pos.y + sz.height.toFloat(),
+                cornerRadiusPx = sz.height.toFloat() * 0.5f
+            )
+            snowController.updateDockBounds(bounds, densityPx)
+        } else {
+            snowController.updateDockBounds(null, densityPx)
+        }
+    }
+
+    LaunchedEffect(showSnowOverlay) {
+        if (!showSnowOverlay) {
+            snowController.reset()
+        } else {
+            syncDockBounds()
         }
     }
 
@@ -197,6 +261,10 @@ fun MainScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
+            .onGloballyPositioned { coords ->
+                dockTracker.rootCoords = coords
+                if (showSnowOverlay) syncDockBounds()
+            }
     ) {
         NavHost(
             navController = navController,
@@ -224,24 +292,23 @@ fun MainScreen(
             composable(Screen.Bars.route) {
                 BarsScreen(
                     barsRepository = barsRepository,
-                    sessionStorage = sessionStorage
+                    absenceRepository = absenceRepository,
+                    sessionStorage = sessionStorage,
+                    deepLinkTarget = pendingBarsDeepLink,
+                    onDeepLinkConsumed = { pendingBarsDeepLink = null }
                 )
             }
             composable(Screen.Email.route) {
                 EmailScreen(
-                    emailRepository = emailRepository
+                    emailRepository = emailRepository,
+                    targetEmailId = pendingEmailDeepLinkId,
+                    onEmailTargetHandled = { pendingEmailDeepLinkId = null }
                 )
             }
             composable(Screen.Headman.route) {
                 if (headmanGroup != null) {
                     HeadmanScreen(barsRepository.headman)
                 }
-            }
-            composable(Screen.Absences.route) {
-                AbsencesScreen(
-                    absenceRepository = absenceRepository,
-                    barsRepository = barsRepository
-                )
             }
             composable(Screen.Settings.route) {
                 SettingsScreen(
@@ -251,7 +318,9 @@ fun MainScreen(
                     updateRepository = updateRepository,
                     onShowUpdateDialog = { state -> updateState = state },
                     currentThemeMode = currentThemeMode,
-                    onThemeModeChanged = onThemeModeChanged
+                    onThemeModeChanged = onThemeModeChanged,
+                    isSnowEnabled = isSnowEnabled,
+                    onSnowEnabledChanged = onSnowEnabledChanged
                 )
             }
         }
@@ -260,6 +329,28 @@ fun MainScreen(
         val fontSize = if (navigationItems.size > 5) 9.sp else 10.sp
         val letterSpacing = if (navigationItems.size > 5) (-0.4).sp else (-0.2).sp
         val haptic = LocalHapticFeedback.current
+        val bg = MaterialTheme.colorScheme.background
+        val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+        val scrimBrush = remember(bg) {
+            Brush.verticalGradient(
+                colorStops = arrayOf(
+                    0.00f to bg.copy(alpha = 0.00f),
+                    0.30f to bg.copy(alpha = 0.12f),
+                    0.60f to bg.copy(alpha = 0.36f),
+                    0.85f to bg.copy(alpha = 0.60f),
+                    1.00f to bg.copy(alpha = 0.76f)
+                )
+            )
+        }
+
+        // Постоянное плавное затухание контента под капсулой нижнего меню (без перехвата касаний)
+        Box(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .height(88.dp + navBarBottom)
+                .background(scrimBrush)
+        )
 
         val selectedIndex = remember(currentRoute, navigationItems) {
             val idx = navigationItems.indexOfFirst { it.route == currentRoute }
@@ -283,6 +374,13 @@ fun MainScreen(
                 .padding(horizontal = 14.dp, vertical = 6.dp),
             contentAlignment = Alignment.Center
         ) {
+            DisposableEffect(Unit) {
+                onDispose {
+                    dockTracker.dockCoords = null
+                    snowController.updateDockBounds(null, densityPx)
+                }
+            }
+
             Surface(
                 shape = CircleShape,
                 color = if (isDark) Color(0xF21C1C1E) else Color(0xF2F2F2F7),
@@ -294,6 +392,18 @@ fun MainScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(64.dp)
+                    .onGloballyPositioned { coords ->
+                        dockTracker.dockCoords = coords
+                        if (showSnowOverlay) syncDockBounds()
+                    }
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null
+                    ) {
+                        if (showSnowOverlay) {
+                            snowController.triggerDockBurst(null)
+                        }
+                    }
             ) {
                 BoxWithConstraints(
                     modifier = Modifier
@@ -324,11 +434,17 @@ fun MainScreen(
                         horizontalArrangement = Arrangement.SpaceAround,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        navigationItems.forEach { screen ->
+                        navigationItems.forEachIndexed { index, screen ->
                             val selected = currentRoute == screen.route
-                            val onClick = remember(screen, onNavigateToDestination) {
+                            val onClick = remember(screen, index, itemCount, showSnowOverlay, onNavigateToDestination) {
                                 {
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    if (showSnowOverlay) {
+                                        val tapX = snowController.dockBounds?.let { b ->
+                                            b.left + b.width * (index + 0.5f) / itemCount.coerceAtLeast(1)
+                                        }
+                                        snowController.triggerDockBurst(tapX)
+                                    }
                                     onNavigateToDestination(screen.route)
                                 }
                             }
@@ -426,6 +542,13 @@ fun MainScreen(
                     }
                 }
             }
+        }
+
+        if (showSnowOverlay) {
+            SeasonalSnowOverlay(
+                controller = snowController,
+                modifier = Modifier.fillMaxSize()
+            )
         }
     }
 

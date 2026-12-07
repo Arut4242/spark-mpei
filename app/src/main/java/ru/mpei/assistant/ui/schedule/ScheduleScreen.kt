@@ -110,8 +110,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
+import ru.mpei.assistant.ui.common.TopBarFadeScrim
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -460,404 +460,36 @@ fun ScheduleScreen(
 
     Scaffold(
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
-        topBar = {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(MaterialTheme.colorScheme.background)
-                    .windowInsetsPadding(WindowInsets.statusBars)
-                    .padding(bottom = 4.dp)
-            ) {
-                TopAppBar(
-                        windowInsets = WindowInsets(0, 0, 0, 0),
-                        colors = TopAppBarDefaults.topAppBarColors(
-                            containerColor = Color.Transparent
-                        ),
-                title = {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier
-                            .clip(ApplePillShape)
-                            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
-                            .border(
-                                width = 0.5.dp,
-                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f),
-                                shape = ApplePillShape
-                            )
-                            .appleClickable { showGroupDialog = true }
-                            .padding(horizontal = 14.dp, vertical = 6.dp)
-                    ) {
-                        val scheduleTypeIcon = when (sessionStorage.selectedScheduleType) {
-                            "person" -> Icons.Default.Person
-                            "auditorium" -> Icons.Default.LocationOn
-                            else -> Icons.Default.School
-                        }
-                        Icon(
-                            imageVector = scheduleTypeIcon,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = currentGroupName ?: "Выбрать расписание",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Icon(
-                            Icons.Default.Edit,
-                            contentDescription = "Сменить расписание",
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(15.dp)
-                        )
-                    }
-                },
-                actions = {
-                    if (currentGroupId != -1L) {
-                        Box(
-                            modifier = Modifier
-                                .size(38.dp)
-                                .clip(CircleShape)
-                                .background(
-                                    if (isFavoritesBarExpanded) Color(0xFFFFB300).copy(alpha = 0.18f)
-                                    else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
-                                )
-                                .border(
-                                    width = 0.5.dp,
-                                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f),
-                                    shape = CircleShape
-                                )
-                                .appleClickable {
-                                    if (favorites.isEmpty() && currentGroupId != -1L && !currentGroupName.isNullOrBlank()) {
-                                        val currentEntity = SearchEntity(
-                                            id = currentGroupId,
-                                            label = currentGroupName ?: "",
-                                            type = sessionStorage.selectedScheduleType
-                                        )
-                                        sessionStorage.addFavoriteSchedule(currentEntity)
-                                        isFavoritesBarExpanded = true
-                                        sessionStorage.isFavoritesBarExpanded = true
-                                        scope.launch {
-                                            snackbarHostState.showSnackbar("«$currentGroupName» добавлено в избранное")
-                                        }
-                                    } else {
-                                        val newState = !isFavoritesBarExpanded
-                                        isFavoritesBarExpanded = newState
-                                        sessionStorage.isFavoritesBarExpanded = newState
-                                    }
-                                },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = if (isFavoritesBarExpanded) Icons.Default.Star else Icons.Default.StarBorder,
-                                contentDescription = if (isFavoritesBarExpanded) "Скрыть строку избранного" else "Показать строку избранного",
-                                tint = if (isFavoritesBarExpanded) Color(0xFFFFB300) else MaterialTheme.colorScheme.onSurface,
-                                modifier = Modifier.size(20.dp)
-                            )
-                        }
-
-                        Spacer(modifier = Modifier.width(8.dp))
-
-                        Box(
-                            modifier = Modifier
-                                .padding(end = 12.dp)
-                                .size(38.dp)
-                                .clip(CircleShape)
-                                .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
-                                .border(
-                                    width = 0.5.dp,
-                                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f),
-                                    shape = CircleShape
-                                )
-                                .appleClickable {
-                                    val now = (baseMonday.clone() as Calendar).apply {
-                                        add(Calendar.WEEK_OF_YEAR, currentWeekOffset)
-                                        add(Calendar.DAY_OF_YEAR, selectedDayIndex)
-                                    }
-                                    DatePickerDialog(
-                                        context,
-                                        { _, year, month, dayOfMonth ->
-                                            val pickedCal = Calendar.getInstance().apply {
-                                                set(year, month, dayOfMonth, 0, 0, 0)
-                                            }
-                                            val pickedMonday = (pickedCal.clone() as Calendar).apply {
-                                                firstDayOfWeek = Calendar.MONDAY
-                                                val dow = get(Calendar.DAY_OF_WEEK)
-                                                val diff = if (dow == Calendar.SUNDAY) 6 else dow - Calendar.MONDAY
-                                                add(Calendar.DAY_OF_YEAR, -diff)
-                                            }
-                                            val diffMillis = pickedMonday.timeInMillis - baseMonday.timeInMillis
-                                            val diffWeeks = (diffMillis / (1000L * 60 * 60 * 24 * 7)).toInt()
-                                            val dow = pickedCal.get(Calendar.DAY_OF_WEEK)
-                                            val dayIdx = if (dow in 2..7) dow - 2 else 0
-                                            scope.launch {
-                                                val targetPage = BASE_DAY_PAGE + diffWeeks * 6 + dayIdx
-                                                weekPagerState.scrollToPage(BASE_WEEK_PAGE + diffWeeks)
-                                                pagerState.scrollToPage(targetPage)
-                                            }
-                                        },
-                                        now.get(Calendar.YEAR),
-                                        now.get(Calendar.MONTH),
-                                        now.get(Calendar.DAY_OF_MONTH)
-                                    ).show()
-                                },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                Icons.Default.CalendarMonth,
-                                contentDescription = "Выбрать дату",
-                                tint = MaterialTheme.colorScheme.onSurface,
-                                modifier = Modifier.size(19.dp)
-                            )
-                        }
-                    }
-                }
-            )
-
-            // Quick favorites horizontal switcher bar
-            AnimatedVisibility(
-                visible = isFavoritesBarExpanded && (favorites.isNotEmpty() || currentGroupId != -1L),
-                enter = fadeIn() + expandVertically(),
-                exit = fadeOut() + shrinkVertically()
-            ) {
-                LazyRow(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 2.dp, bottom = 6.dp),
-                    contentPadding = PaddingValues(horizontal = 16.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    items(localFavorites, key = { "${it.type}_${it.id}" }) { fav ->
-                        val favType = fav.type ?: "group"
-                        val isSelected = fav.id == currentGroupId && favType == sessionStorage.selectedScheduleType
-                        val isBeingDragged = draggedItem?.id == fav.id && (draggedItem?.type ?: "group") == favType
-                        val favKey = "${fav.type}_${fav.id}"
-                        val favIcon = when (favType) {
-                            "person" -> Icons.Default.Person
-                            "auditorium" -> Icons.Default.LocationOn
-                            else -> Icons.Default.School
-                        }
-                        Row(
-                            modifier = Modifier
-                                .zIndex(if (isBeingDragged) 10f else 1f)
-                                .graphicsLayer {
-                                    if (isBeingDragged) {
-                                        translationX = dragOffsetX
-                                        scaleX = 1.08f
-                                        scaleY = 1.08f
-                                        shadowElevation = 8.dp.toPx()
-                                    }
-                                }
-                                .animateItem()
-                                .onSizeChanged { size ->
-                                    itemWidths[favKey] = size.width.toFloat()
-                                }
-                                .clip(ApplePillShape)
-                                .background(
-                                    if (isSelected) MaterialTheme.colorScheme.primary
-                                    else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = if (isBeingDragged) 0.85f else 0.5f)
-                                )
-                                .pointerInput(favKey) {
-                                    detectTapAndDragAfterLongPress(
-                                        onTap = {
-                                            if (draggedItem == null && !isSelected) {
-                                                selectScheduleTarget(fav)
-                                            }
-                                        },
-                                        onDragStart = {
-                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                            draggedItem = fav
-                                            dragOffsetX = 0f
-                                            totalDragDistance = 0f
-                                        },
-                                        onDrag = { _, dragAmount ->
-                                            dragOffsetX += dragAmount.x
-                                            totalDragDistance += abs(dragAmount.x)
-
-                                            val currentIdx = localFavorites.indexOfFirst { it.id == fav.id && (it.type ?: "group") == favType }
-                                            if (currentIdx != -1) {
-                                                val spacingPx = with(density) { 8.dp.toPx() }
-                                                // Dragging right
-                                                if (dragOffsetX > 0 && currentIdx < localFavorites.size - 1) {
-                                                    val nextFav = localFavorites[currentIdx + 1]
-                                                    val nextKey = "${nextFav.type}_${nextFav.id}"
-                                                    val nextWidth = itemWidths[nextKey] ?: 120f
-                                                    val threshold = nextWidth * 0.5f + spacingPx
-                                                    if (dragOffsetX > threshold) {
-                                                        val mutable = localFavorites.toMutableList()
-                                                        Collections.swap(mutable, currentIdx, currentIdx + 1)
-                                                        localFavorites = mutable
-                                                        dragOffsetX -= (nextWidth + spacingPx)
-                                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                    }
-                                                }
-                                                // Dragging left
-                                                else if (dragOffsetX < 0 && currentIdx > 0) {
-                                                    val prevFav = localFavorites[currentIdx - 1]
-                                                    val prevKey = "${prevFav.type}_${prevFav.id}"
-                                                    val prevWidth = itemWidths[prevKey] ?: 120f
-                                                    val threshold = -(prevWidth * 0.5f + spacingPx)
-                                                    if (dragOffsetX < threshold) {
-                                                        val mutable = localFavorites.toMutableList()
-                                                        Collections.swap(mutable, currentIdx, currentIdx - 1)
-                                                        localFavorites = mutable
-                                                        dragOffsetX += (prevWidth + spacingPx)
-                                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                    }
-                                                }
-                                            }
-                                        },
-                                        onDragEnd = {
-                                            if (totalDragDistance < 8f) {
-                                                itemToDeleteFromFavorites = fav
-                                            } else {
-                                                sessionStorage.favoriteSchedules = localFavorites
-                                            }
-                                            draggedItem = null
-                                            dragOffsetX = 0f
-                                        },
-                                        onDragCancel = {
-                                            draggedItem = null
-                                            dragOffsetX = 0f
-                                            localFavorites = favorites
-                                        }
-                                    )
-                                }
-                                .padding(horizontal = 12.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(
-                                imageVector = favIcon,
-                                contentDescription = null,
-                                tint = if (isSelected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(14.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = fav.label,
-                                fontSize = 12.sp,
-                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
-                                color = if (isSelected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
-                                maxLines = 1,
-                                softWrap = false
-                            )
-                        }
-                    }
-
-                    val isCurrentInFavorites = favorites.any { it.id == currentGroupId && (it.type ?: "group") == sessionStorage.selectedScheduleType }
-                    if (!isCurrentInFavorites && currentGroupId != -1L && !currentGroupName.isNullOrBlank()) {
-                        item {
-                            Row(
-                                modifier = Modifier
-                                    .clip(ApplePillShape)
-                                    .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f))
-                                    .border(
-                                        width = 1.dp,
-                                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
-                                        shape = ApplePillShape
-                                    )
-                                    .appleClickable {
-                                        val entity = SearchEntity(
-                                            id = currentGroupId,
-                                            label = currentGroupName ?: "",
-                                            type = sessionStorage.selectedScheduleType
-                                        )
-                                        sessionStorage.addFavoriteSchedule(entity)
-                                        scope.launch {
-                                            snackbarHostState.showSnackbar("«$currentGroupName» добавлено в избранное")
-                                        }
-                                    }
-                                    .padding(horizontal = 10.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Add,
-                                    contentDescription = "Добавить в избранное",
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(14.dp)
-                                )
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text(
-                                    text = "В избранное",
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    color = MaterialTheme.colorScheme.primary,
-                                    maxLines = 1,
-                                    softWrap = false
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            AnimatedVisibility(
-                visible = isRefreshing,
-                enter = fadeIn() + expandVertically(),
-                exit = fadeOut() + shrinkVertically()
-            ) {
-                LinearProgressIndicator(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(2.dp),
-                    color = MaterialTheme.colorScheme.primary,
-                    trackColor = Color.Transparent
-                )
-            }
+        snackbarHost = { AppleSnackbarHost(snackbarHostState) }
+    ) { _ ->
+        val density = LocalDensity.current
+        val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+        var headerHeightPx by remember { mutableIntStateOf(0) }
+        val topOverlayPadding = remember(headerHeightPx, density, currentGroupId) {
+            if (headerHeightPx > 0) with(density) { headerHeightPx.toDp() }
+            else if (currentGroupId == -1L) 92.dp else 210.dp
         }
-    },
-    snackbarHost = { AppleSnackbarHost(snackbarHostState) }
-    ) { innerPadding ->
-        if (currentGroupId == -1L) {
-            // No group selected
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding),
-                contentAlignment = Alignment.Center
-            ) {
-                Button(onClick = { showGroupDialog = true }) {
-                    Text("Выбрать группу")
-                }
-            }
-        } else {
-            var datesPanelHeightPx by remember { mutableIntStateOf(0) }
-            var floatingControlsHeightPx by remember { mutableIntStateOf(0) }
-            val density = LocalDensity.current
-            val datesPanelHeightDp = remember(datesPanelHeightPx, density) {
-                if (datesPanelHeightPx > 0) with(density) { datesPanelHeightPx.toDp() }
-                else 100.dp
-            }
-            val floatingControlsHeightDp = remember(floatingControlsHeightPx, density) {
-                if (floatingControlsHeightPx > 0) with(density) { floatingControlsHeightPx.toDp() }
-                else if (showTodayButton) 138.dp else 104.dp
-            }
-            // Clip schedule at the vertical middle of the dates panel so items never emerge from the top
-            val clipOffsetDp = remember(datesPanelHeightDp) { 4.dp + datesPanelHeightDp / 2 }
-            val topContentPadding = remember(floatingControlsHeightDp, clipOffsetDp) {
-                if (floatingControlsHeightDp > clipOffsetDp) floatingControlsHeightDp - clipOffsetDp + 8.dp else 8.dp
-            }
 
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(top = innerPadding.calculateTopPadding())
-            ) {
-                // Swipeable schedule list clipped at the middle of the dates panel
+        Box(modifier = Modifier.fillMaxSize()) {
+            // 1. Нижний слой: контент во всю высоту экрана (плавно уходит под плавающую шапку и панель недель)
+            if (currentGroupId == -1L) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(top = clipOffsetDp)
-                        .clipToBounds()
+                        .padding(top = topOverlayPadding, bottom = 100.dp + navBarBottom),
+                    contentAlignment = Alignment.Center
                 ) {
-                    HorizontalPager(
-                        state = pagerState,
-                        modifier = Modifier.fillMaxSize(),
-                        key = { pageIndex -> pageIndex },
-                        beyondViewportPageCount = 1
-                    ) { pageIndex ->
+                    Button(onClick = { showGroupDialog = true }) {
+                        Text("Выбрать группу")
+                    }
+                }
+            } else {
+                HorizontalPager(
+                    state = pagerState,
+                    modifier = Modifier.fillMaxSize(),
+                    key = { pageIndex -> pageIndex },
+                    beyondViewportPageCount = 1
+                ) { pageIndex ->
                     val dayOffset = pageIndex - BASE_DAY_PAGE
                     val pageWeekOffset = Math.floorDiv(dayOffset, 6)
                     val pageDayIndex = Math.floorMod(dayOffset, 6)
@@ -874,12 +506,19 @@ fun ScheduleScreen(
 
                     Box(modifier = Modifier.fillMaxSize()) {
                         if (isLoading && lessons.isEmpty()) {
-                            CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(top = topOverlayPadding, bottom = 100.dp + navBarBottom),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                CircularProgressIndicator()
+                            }
                         } else if (pageLessons.isEmpty()) {
                             Box(
                                 modifier = Modifier
                                     .fillMaxSize()
-                                    .padding(start = 24.dp, end = 24.dp, top = topContentPadding + 16.dp, bottom = 100.dp),
+                                    .padding(start = 24.dp, end = 24.dp, top = topOverlayPadding + 16.dp, bottom = 100.dp + navBarBottom),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Card(
@@ -945,8 +584,8 @@ fun ScheduleScreen(
                                 contentPadding = PaddingValues(
                                     start = 16.dp,
                                     end = 16.dp,
-                                    top = topContentPadding,
-                                    bottom = 100.dp + WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+                                    top = topOverlayPadding + 6.dp,
+                                    bottom = 100.dp + navBarBottom
                                 ),
                                 verticalArrangement = Arrangement.spacedBy(14.dp)
                             ) {
@@ -1009,24 +648,370 @@ fun ScheduleScreen(
                 }
             }
 
-            // Floating Controls Overlay (Dates panel + return to today button)
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .align(Alignment.TopCenter)
-                        .onSizeChanged { size ->
-                            floatingControlsHeightPx = size.height
-                        },
-                    horizontalAlignment = Alignment.CenterHorizontally
+            // 2. Плавное верхнее затухание под плавающей шапкой и панелью недель
+            TopBarFadeScrim(
+                height = topOverlayPadding + 18.dp,
+                modifier = Modifier.align(Alignment.TopCenter)
+            )
+
+            // 3. Верхний плавающий блок на полностью прозрачном фоне
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .align(Alignment.TopCenter)
+                    .background(Color.Transparent)
+                    .onSizeChanged { size ->
+                        headerHeightPx = size.height
+                    }
+                    .windowInsetsPadding(WindowInsets.statusBars)
+                    .padding(bottom = 4.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                TopAppBar(
+                    windowInsets = WindowInsets(0, 0, 0, 0),
+                    colors = TopAppBarDefaults.topAppBarColors(
+                        containerColor = Color.Transparent
+                    ),
+                    title = {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .clip(ApplePillShape)
+                                .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.92f))
+                                .border(
+                                    width = 0.5.dp,
+                                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f),
+                                    shape = ApplePillShape
+                                )
+                                .appleClickable { showGroupDialog = true }
+                                .padding(horizontal = 14.dp, vertical = 6.dp)
+                        ) {
+                            val scheduleTypeIcon = when (sessionStorage.selectedScheduleType) {
+                                "person" -> Icons.Default.Person
+                                "auditorium" -> Icons.Default.LocationOn
+                                else -> Icons.Default.School
+                            }
+                            Icon(
+                                imageVector = scheduleTypeIcon,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = currentGroupName ?: "Выбрать расписание",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Icon(
+                                Icons.Default.Edit,
+                                contentDescription = "Сменить расписание",
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(15.dp)
+                            )
+                        }
+                    },
+                    actions = {
+                        if (currentGroupId != -1L) {
+                            Box(
+                                modifier = Modifier
+                                    .size(38.dp)
+                                    .clip(CircleShape)
+                                    .background(
+                                        if (isFavoritesBarExpanded) Color(0xFFFFB300).copy(alpha = 0.22f)
+                                        else MaterialTheme.colorScheme.surface.copy(alpha = 0.92f)
+                                    )
+                                    .border(
+                                        width = 0.5.dp,
+                                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f),
+                                        shape = CircleShape
+                                    )
+                                    .appleClickable {
+                                        if (favorites.isEmpty() && currentGroupId != -1L && !currentGroupName.isNullOrBlank()) {
+                                            val currentEntity = SearchEntity(
+                                                id = currentGroupId,
+                                                label = currentGroupName ?: "",
+                                                type = sessionStorage.selectedScheduleType
+                                            )
+                                            sessionStorage.addFavoriteSchedule(currentEntity)
+                                            isFavoritesBarExpanded = true
+                                            sessionStorage.isFavoritesBarExpanded = true
+                                            scope.launch {
+                                                snackbarHostState.showSnackbar("«$currentGroupName» добавлено в избранное")
+                                            }
+                                        } else {
+                                            val newState = !isFavoritesBarExpanded
+                                            isFavoritesBarExpanded = newState
+                                            sessionStorage.isFavoritesBarExpanded = newState
+                                        }
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = if (isFavoritesBarExpanded) Icons.Default.Star else Icons.Default.StarBorder,
+                                    contentDescription = if (isFavoritesBarExpanded) "Скрыть строку избранного" else "Показать строку избранного",
+                                    tint = if (isFavoritesBarExpanded) Color(0xFFFFB300) else MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+
+                            Spacer(modifier = Modifier.width(8.dp))
+
+                            Box(
+                                modifier = Modifier
+                                    .padding(end = 12.dp)
+                                    .size(38.dp)
+                                    .clip(CircleShape)
+                                    .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.92f))
+                                    .border(
+                                        width = 0.5.dp,
+                                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f),
+                                        shape = CircleShape
+                                    )
+                                    .appleClickable {
+                                        val now = (baseMonday.clone() as Calendar).apply {
+                                            add(Calendar.WEEK_OF_YEAR, currentWeekOffset)
+                                            add(Calendar.DAY_OF_YEAR, selectedDayIndex)
+                                        }
+                                        DatePickerDialog(
+                                            context,
+                                            { _, year, month, dayOfMonth ->
+                                                val pickedCal = Calendar.getInstance().apply {
+                                                    set(year, month, dayOfMonth, 0, 0, 0)
+                                                }
+                                                val pickedMonday = (pickedCal.clone() as Calendar).apply {
+                                                    firstDayOfWeek = Calendar.MONDAY
+                                                    val dow = get(Calendar.DAY_OF_WEEK)
+                                                    val diff = if (dow == Calendar.SUNDAY) 6 else dow - Calendar.MONDAY
+                                                    add(Calendar.DAY_OF_YEAR, -diff)
+                                                }
+                                                val diffMillis = pickedMonday.timeInMillis - baseMonday.timeInMillis
+                                                val diffWeeks = (diffMillis / (1000L * 60 * 60 * 24 * 7)).toInt()
+                                                val dow = pickedCal.get(Calendar.DAY_OF_WEEK)
+                                                val dayIdx = if (dow in 2..7) dow - 2 else 0
+                                                scope.launch {
+                                                    val targetPage = BASE_DAY_PAGE + diffWeeks * 6 + dayIdx
+                                                    weekPagerState.scrollToPage(BASE_WEEK_PAGE + diffWeeks)
+                                                    pagerState.scrollToPage(targetPage)
+                                                }
+                                            },
+                                            now.get(Calendar.YEAR),
+                                            now.get(Calendar.MONTH),
+                                            now.get(Calendar.DAY_OF_MONTH)
+                                        ).show()
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    Icons.Default.CalendarMonth,
+                                    contentDescription = "Выбрать дату",
+                                    tint = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.size(19.dp)
+                                )
+                            }
+                        }
+                    }
+                )
+
+                // Quick favorites horizontal switcher bar
+                AnimatedVisibility(
+                    visible = isFavoritesBarExpanded && (favorites.isNotEmpty() || currentGroupId != -1L),
+                    enter = fadeIn() + expandVertically(),
+                    exit = fadeOut() + shrinkVertically()
                 ) {
+                    LazyRow(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 2.dp, bottom = 6.dp),
+                        contentPadding = PaddingValues(horizontal = 16.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        items(localFavorites, key = { "${it.type}_${it.id}" }) { fav ->
+                            val favType = fav.type ?: "group"
+                            val isSelected = fav.id == currentGroupId && favType == sessionStorage.selectedScheduleType
+                            val isBeingDragged = draggedItem?.id == fav.id && (draggedItem?.type ?: "group") == favType
+                            val favKey = "${fav.type}_${fav.id}"
+                            val favIcon = when (favType) {
+                                "person" -> Icons.Default.Person
+                                "auditorium" -> Icons.Default.LocationOn
+                                else -> Icons.Default.School
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .zIndex(if (isBeingDragged) 10f else 1f)
+                                    .graphicsLayer {
+                                        if (isBeingDragged) {
+                                            translationX = dragOffsetX
+                                            scaleX = 1.08f
+                                            scaleY = 1.08f
+                                            shadowElevation = 8.dp.toPx()
+                                        }
+                                    }
+                                    .animateItem()
+                                    .onSizeChanged { size ->
+                                        itemWidths[favKey] = size.width.toFloat()
+                                    }
+                                    .clip(ApplePillShape)
+                                    .background(
+                                        if (isSelected) MaterialTheme.colorScheme.primary
+                                        else MaterialTheme.colorScheme.surface.copy(alpha = if (isBeingDragged) 0.96f else 0.92f)
+                                    )
+                                    .pointerInput(favKey) {
+                                        detectTapAndDragAfterLongPress(
+                                            onTap = {
+                                                if (draggedItem == null && !isSelected) {
+                                                    selectScheduleTarget(fav)
+                                                }
+                                            },
+                                            onDragStart = {
+                                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                draggedItem = fav
+                                                dragOffsetX = 0f
+                                                totalDragDistance = 0f
+                                            },
+                                            onDrag = { _, dragAmount ->
+                                                dragOffsetX += dragAmount.x
+                                                totalDragDistance += abs(dragAmount.x)
+
+                                                val currentIdx = localFavorites.indexOfFirst { it.id == fav.id && (it.type ?: "group") == favType }
+                                                if (currentIdx != -1) {
+                                                    val spacingPx = with(density) { 8.dp.toPx() }
+                                                    // Dragging right
+                                                    if (dragOffsetX > 0 && currentIdx < localFavorites.size - 1) {
+                                                        val nextFav = localFavorites[currentIdx + 1]
+                                                        val nextKey = "${nextFav.type}_${nextFav.id}"
+                                                        val nextWidth = itemWidths[nextKey] ?: 120f
+                                                        val threshold = nextWidth * 0.5f + spacingPx
+                                                        if (dragOffsetX > threshold) {
+                                                            val mutable = localFavorites.toMutableList()
+                                                            Collections.swap(mutable, currentIdx, currentIdx + 1)
+                                                            localFavorites = mutable
+                                                            dragOffsetX -= (nextWidth + spacingPx)
+                                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                        }
+                                                    }
+                                                    // Dragging left
+                                                    else if (dragOffsetX < 0 && currentIdx > 0) {
+                                                        val prevFav = localFavorites[currentIdx - 1]
+                                                        val prevKey = "${prevFav.type}_${prevFav.id}"
+                                                        val prevWidth = itemWidths[prevKey] ?: 120f
+                                                        val threshold = -(prevWidth * 0.5f + spacingPx)
+                                                        if (dragOffsetX < threshold) {
+                                                            val mutable = localFavorites.toMutableList()
+                                                            Collections.swap(mutable, currentIdx, currentIdx - 1)
+                                                            localFavorites = mutable
+                                                            dragOffsetX += (prevWidth + spacingPx)
+                                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                        }
+                                                    }
+                                                }
+                                            },
+                                            onDragEnd = {
+                                                if (totalDragDistance < 8f) {
+                                                    itemToDeleteFromFavorites = fav
+                                                } else {
+                                                    sessionStorage.favoriteSchedules = localFavorites
+                                                }
+                                                draggedItem = null
+                                                dragOffsetX = 0f
+                                            },
+                                            onDragCancel = {
+                                                draggedItem = null
+                                                dragOffsetX = 0f
+                                                localFavorites = favorites
+                                            }
+                                        )
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = favIcon,
+                                    contentDescription = null,
+                                    tint = if (isSelected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = fav.label,
+                                    fontSize = 12.sp,
+                                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                                    color = if (isSelected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                        }
+
+                        val isCurrentInFavorites = favorites.any { it.id == currentGroupId && (it.type ?: "group") == sessionStorage.selectedScheduleType }
+                        if (!isCurrentInFavorites && currentGroupId != -1L && !currentGroupName.isNullOrBlank()) {
+                            item {
+                                Row(
+                                    modifier = Modifier
+                                        .clip(ApplePillShape)
+                                        .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.92f))
+                                        .border(
+                                            width = 1.dp,
+                                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
+                                            shape = ApplePillShape
+                                        )
+                                        .appleClickable {
+                                            val entity = SearchEntity(
+                                                id = currentGroupId,
+                                                label = currentGroupName ?: "",
+                                                type = sessionStorage.selectedScheduleType
+                                            )
+                                            sessionStorage.addFavoriteSchedule(entity)
+                                            scope.launch {
+                                                snackbarHostState.showSnackbar("«$currentGroupName» добавлено в избранное")
+                                            }
+                                        }
+                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Add,
+                                        contentDescription = "Добавить в избранное",
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(
+                                        text = "В избранное",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                AnimatedVisibility(
+                    visible = isRefreshing,
+                    enter = fadeIn() + expandVertically(),
+                    exit = fadeOut() + shrinkVertically()
+                ) {
+                    LinearProgressIndicator(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(2.dp),
+                        color = MaterialTheme.colorScheme.primary,
+                        trackColor = Color.Transparent
+                    )
+                }
+
+                if (currentGroupId != -1L) {
                     // Week Switcher Panel - Standalone rounded panel (island)
                     Surface(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 4.dp)
-                            .onSizeChanged { size ->
-                                datesPanelHeightPx = size.height
-                            },
+                            .padding(horizontal = 14.dp, vertical = 4.dp),
                         shape = RoundedCornerShape(22.dp),
                         color = MaterialTheme.colorScheme.surface,
                         tonalElevation = 2.dp,

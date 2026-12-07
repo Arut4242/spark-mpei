@@ -4,16 +4,20 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Toast
 import org.jsoup.Jsoup
+import java.io.ByteArrayInputStream
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import ru.mpei.assistant.ui.theme.isAppInDarkTheme
@@ -31,6 +35,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -90,6 +95,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -98,7 +104,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import ru.mpei.assistant.ui.common.TopBarFadeScrim
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -139,6 +147,8 @@ enum class EmailFilterTab(val title: String) {
 @Composable
 fun EmailScreen(
     emailRepository: EmailRepository,
+    targetEmailId: Long? = null,
+    onEmailTargetHandled: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val scope = rememberCoroutineScope()
@@ -201,6 +211,35 @@ fun EmailScreen(
         }
     }
 
+    LaunchedEffect(targetEmailId, isAuthorized, emails) {
+        if (targetEmailId == null || targetEmailId <= 0L) {
+            if (targetEmailId != null) onEmailTargetHandled()
+            return@LaunchedEffect
+        }
+        if (!isAuthorized || !emailRepository.isAuthorized()) {
+            onEmailTargetHandled()
+            return@LaunchedEffect
+        }
+        val localMatch = emails.firstOrNull { it.id == targetEmailId }
+        if (localMatch != null) {
+            selectedEmail = localMatch
+            if (localMatch.isUnread) {
+                emailRepository.markAsRead(localMatch.id)
+            }
+            onEmailTargetHandled()
+        } else {
+            val fetched = emailRepository.fetchEmailDetails(targetEmailId)
+            if (fetched.isSuccess) {
+                val msg = fetched.getOrThrow()
+                selectedEmail = msg
+                if (msg.isUnread) {
+                    emailRepository.markAsRead(msg.id)
+                }
+            }
+            onEmailTargetHandled()
+        }
+    }
+
     // Full screen detail view when an email is selected
     if (selectedEmail != null) {
         BackHandler(enabled = true) {
@@ -218,131 +257,346 @@ fun EmailScreen(
     Scaffold(
         modifier = modifier.fillMaxSize(),
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
-        snackbarHost = { AppleSnackbarHost(snackbarHostState) },
-        topBar = {
-            Surface(
-                shape = RoundedCornerShape(22.dp),
-                color = MaterialTheme.colorScheme.surface,
-                shadowElevation = 4.dp,
-                border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .windowInsetsPadding(WindowInsets.statusBars)
-                    .padding(horizontal = 12.dp, vertical = 4.dp)
-            ) {
-                TopAppBar(
-                    windowInsets = WindowInsets(0, 0, 0, 0),
-                    title = {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
+        snackbarHost = { AppleSnackbarHost(snackbarHostState) }
+    ) { _ ->
+        val density = LocalDensity.current
+        val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+        val imeBottom = WindowInsets.ime.asPaddingValues().calculateBottomPadding()
+        val loginBottomPadding = maxOf(80.dp + navBarBottom, imeBottom)
+        var headerHeightPx by remember { mutableIntStateOf(0) }
+        val topOverlayPadding = if (headerHeightPx > 0) {
+            with(density) { headerHeightPx.toDp() }
+        } else {
+            if (isAuthorized) 188.dp else 92.dp
+        }
+
+        val filteredEmails = remember(emails, searchQuery, selectedTab) {
+            emails.filter { email ->
+                val matchesSearch = if (searchQuery.isBlank()) {
+                    true
+                } else {
+                    val q = searchQuery.trim().lowercase()
+                    email.senderName.lowercase().contains(q) ||
+                    email.senderEmail.lowercase().contains(q) ||
+                    email.subject.lowercase().contains(q) ||
+                    email.snippet.lowercase().contains(q)
+                }
+
+                val matchesTab = when (selectedTab) {
+                    EmailFilterTab.ALL -> true
+                    EmailFilterTab.UNREAD -> email.isUnread
+                    EmailFilterTab.WITH_ATTACHMENTS -> email.hasAttachments
+                    EmailFilterTab.URGENT -> email.isUrgent
+                }
+
+                matchesSearch && matchesTab
+            }
+        }
+
+        val groupedEmails = remember(filteredEmails) {
+            groupEmailsByDate(filteredEmails)
+        }
+
+        Box(modifier = Modifier.fillMaxSize()) {
+            // 1. Нижний слой: контент во всю высоту экрана (плавно уходит под шапку, поиск и фильтры)
+            if (!isAuthorized) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState())
+                        .padding(
+                            start = 16.dp,
+                            end = 16.dp,
+                            top = topOverlayPadding + 12.dp,
+                            bottom = loginBottomPadding + 12.dp
+                        ),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center
+                ) {
+                    EmailLoginCard(
+                        onLoginSuccess = { isAuthorized = true },
+                        emailRepository = emailRepository,
+                        snackbarHostState = snackbarHostState,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            } else if (filteredEmails.isEmpty() && isRefreshing) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(top = topOverlayPadding, bottom = 100.dp + navBarBottom),
+                    contentAlignment = Alignment.Center
+                ) {
+                    CircularProgressIndicator()
+                }
+            } else if (filteredEmails.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(
+                            start = 32.dp,
+                            end = 32.dp,
+                            top = topOverlayPadding,
+                            bottom = 100.dp + navBarBottom
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Icon(
+                            imageVector = Icons.Default.Email,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f),
+                            modifier = Modifier.size(56.dp)
+                        )
+                        Spacer(modifier = Modifier.height(12.dp))
+                        Text(
+                            text = if (searchQuery.isNotBlank()) "Ничего не найдено" else "Писем пока нет",
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            text = if (searchQuery.isNotBlank()) "Попробуйте изменить поисковый запрос" else "Потяните для обновления или нажмите значок синхронизации",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
+                        )
+                    }
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    state = listState,
+                    contentPadding = PaddingValues(
+                        start = 16.dp,
+                        end = 16.dp,
+                        top = topOverlayPadding + 4.dp,
+                        bottom = 100.dp + navBarBottom
+                    ),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    groupedEmails.forEach { (dateGroupTitle, groupList) ->
+                        item(key = "group_header_$dateGroupTitle") {
                             Text(
-                                text = "Почта ОСЭП",
-                                fontWeight = FontWeight.Bold
+                                text = dateGroupTitle,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = AppleBlue,
+                                modifier = Modifier.padding(start = 4.dp, top = 8.dp, bottom = 2.dp)
                             )
-                            if (isAuthorized && unreadCount > 0) {
-                                Box(
-                                    modifier = Modifier
-                                        .clip(ApplePillShape)
-                                        .background(AppleBlue)
-                                        .padding(horizontal = 8.dp, vertical = 2.dp)
+                        }
+
+                        items(
+                            items = groupList,
+                            key = { it.id }
+                        ) { email ->
+                            EmailListItemCard(
+                                email = email,
+                                onClick = {
+                                    selectedEmail = email
+                                    if (email.isUnread) {
+                                        scope.launch { emailRepository.markAsRead(email.id) }
+                                    }
+                                }
+                            )
+                        }
+                    }
+
+                    if (isLoadingOlder) {
+                        item(key = "footer_loading_older") {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 12.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp,
+                                        color = AppleBlue
+                                    )
                                     Text(
-                                        text = "$unreadCount",
-                                        color = Color.White,
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Bold
+                                        text = "Загрузка предыдущих писем...",
+                                        fontSize = 12.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
                             }
                         }
-                    },
-                    actions = {
-                        if (isAuthorized) {
-                            IconButton(
-                                onClick = {
-                                    scope.launch {
-                                        isRefreshing = true
-                                        loadOlderError = null
-                                        val res = emailRepository.refreshEmails()
-                                        isRefreshing = false
-                                        if (res.isFailure) {
-                                            snackbarHostState.showSnackbar(
-                                                res.exceptionOrNull()?.localizedMessage ?: "Ошибка обновления почты"
-                                            )
+                    } else if (loadOlderError != null) {
+                        item(key = "footer_error_older") {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 8.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                TextButton(
+                                    onClick = {
+                                        scope.launch {
+                                            loadOlderError = null
+                                            isLoadingOlder = true
+                                            val res = emailRepository.loadOlderEmails()
+                                            isLoadingOlder = false
+                                            if (res.isFailure) {
+                                                loadOlderError = res.exceptionOrNull()?.localizedMessage ?: "Ошибка загрузки"
+                                            }
                                         }
                                     }
-                                },
-                                enabled = !isRefreshing
-                            ) {
-                                if (isRefreshing) {
-                                    CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
-                                } else {
-                                    Icon(Icons.Default.Refresh, contentDescription = "Обновить")
+                                ) {
+                                    Text(
+                                        text = "Не удалось загрузить старые письма. Повторить",
+                                        fontSize = 12.sp,
+                                        color = AppleBlue
+                                    )
                                 }
                             }
-                            IconButton(onClick = { showLogoutDialog = true }) {
-                                Icon(Icons.AutoMirrored.Filled.Logout, contentDescription = "Выйти")
+                        }
+                    } else if (hasMoreOlder && filteredEmails.isNotEmpty() && searchQuery.isBlank() && selectedTab == EmailFilterTab.ALL && emailRepository.oldestLoadedMessageNumber != null) {
+                        item(key = "footer_load_more_button") {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 6.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                TextButton(
+                                    onClick = {
+                                        scope.launch {
+                                            loadOlderError = null
+                                            isLoadingOlder = true
+                                            val res = emailRepository.loadOlderEmails()
+                                            isLoadingOlder = false
+                                            if (res.isFailure) {
+                                                loadOlderError = res.exceptionOrNull()?.localizedMessage ?: "Ошибка загрузки"
+                                            }
+                                        }
+                                    }
+                                ) {
+                                    Text(
+                                        text = "Загрузить более ранние письма",
+                                        fontSize = 12.sp,
+                                        color = AppleBlue
+                                    )
+                                }
                             }
                         }
-                    },
-                    colors = TopAppBarDefaults.topAppBarColors(
-                        containerColor = Color.Transparent
-                    )
-                )
-            }
-        }
-    ) { innerPadding ->
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-        ) {
-            if (!isAuthorized) {
-                EmailLoginCard(
-                    onLoginSuccess = { isAuthorized = true },
-                    emailRepository = emailRepository,
-                    snackbarHostState = snackbarHostState,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(16.dp)
-                        .align(Alignment.Center)
-                )
-            } else {
-                val filteredEmails = remember(emails, searchQuery, selectedTab) {
-                    emails.filter { email ->
-                        val matchesSearch = if (searchQuery.isBlank()) {
-                            true
-                        } else {
-                            val q = searchQuery.trim().lowercase()
-                            email.senderName.lowercase().contains(q) ||
-                            email.senderEmail.lowercase().contains(q) ||
-                            email.subject.lowercase().contains(q) ||
-                            email.snippet.lowercase().contains(q)
+                    } else if (!hasMoreOlder && filteredEmails.isNotEmpty() && searchQuery.isBlank() && selectedTab == EmailFilterTab.ALL) {
+                        item(key = "footer_all_loaded") {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 12.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "Все письма загружены",
+                                    fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+                                )
+                            }
                         }
-
-                        val matchesTab = when (selectedTab) {
-                            EmailFilterTab.ALL -> true
-                            EmailFilterTab.UNREAD -> email.isUnread
-                            EmailFilterTab.WITH_ATTACHMENTS -> email.hasAttachments
-                            EmailFilterTab.URGENT -> email.isUrgent
-                        }
-
-                        matchesSearch && matchesTab
                     }
                 }
+            }
 
-                val groupedEmails = remember(filteredEmails) {
-                    groupEmailsByDate(filteredEmails)
+            // 2. Плавное верхнее затухание под плавающей шапкой, поиском и фильтрами
+            TopBarFadeScrim(
+                height = topOverlayPadding + 18.dp,
+                modifier = Modifier.align(Alignment.TopCenter)
+            )
+
+            // 3. Верхний плавающий блок на полностью прозрачном фоне
+            Column(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .background(Color.Transparent)
+                    .onSizeChanged { size ->
+                        headerHeightPx = size.height
+                    }
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(22.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    shadowElevation = 4.dp,
+                    border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .windowInsetsPadding(WindowInsets.statusBars)
+                        .padding(horizontal = 12.dp, vertical = 4.dp)
+                ) {
+                    TopAppBar(
+                        windowInsets = WindowInsets(0, 0, 0, 0),
+                        title = {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = "Почта ОСЭП",
+                                    fontWeight = FontWeight.Bold
+                                )
+                                if (isAuthorized && unreadCount > 0) {
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(ApplePillShape)
+                                            .background(AppleBlue)
+                                            .padding(horizontal = 8.dp, vertical = 2.dp)
+                                    ) {
+                                        Text(
+                                            text = "$unreadCount",
+                                            color = Color.White,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                }
+                            }
+                        },
+                        actions = {
+                            if (isAuthorized) {
+                                IconButton(
+                                    onClick = {
+                                        scope.launch {
+                                            isRefreshing = true
+                                            loadOlderError = null
+                                            val res = emailRepository.refreshEmails()
+                                            isRefreshing = false
+                                            if (res.isFailure) {
+                                                snackbarHostState.showSnackbar(
+                                                    res.exceptionOrNull()?.localizedMessage ?: "Ошибка обновления почты"
+                                                )
+                                            }
+                                        }
+                                    },
+                                    enabled = !isRefreshing
+                                ) {
+                                    if (isRefreshing) {
+                                        CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                                    } else {
+                                        Icon(Icons.Default.Refresh, contentDescription = "Обновить")
+                                    }
+                                }
+                                IconButton(onClick = { showLogoutDialog = true }) {
+                                    Icon(Icons.AutoMirrored.Filled.Logout, contentDescription = "Выйти")
+                                }
+                            }
+                        },
+                        colors = TopAppBarDefaults.topAppBarColors(
+                            containerColor = Color.Transparent
+                        )
+                    )
                 }
 
-                Column(modifier = Modifier.fillMaxSize()) {
+                if (isAuthorized) {
                     // Search Bar (как в Outlook "Поиск в почте и среди людей")
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 8.dp)
+                            .padding(horizontal = 16.dp, vertical = 6.dp)
                     ) {
                         OutlinedTextField(
                             value = searchQuery,
@@ -376,10 +630,10 @@ fun EmailScreen(
                             singleLine = true,
                             shape = RoundedCornerShape(12.dp),
                             colors = OutlinedTextFieldDefaults.colors(
-                                focusedContainerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
-                                unfocusedContainerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
+                                focusedContainerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
+                                unfocusedContainerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
                                 focusedBorderColor = AppleBlue,
-                                unfocusedBorderColor = Color.Transparent
+                                unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
                             ),
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -397,13 +651,22 @@ fun EmailScreen(
                     ) {
                         EmailFilterTab.values().forEach { tab ->
                             val isSelected = selectedTab == tab
-                            val chipBg = if (isSelected) AppleBlue else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+                            val chipBg = if (isSelected) AppleBlue else MaterialTheme.colorScheme.surface.copy(alpha = 0.92f)
                             val chipTextColor = if (isSelected) Color.White else MaterialTheme.colorScheme.onSurfaceVariant
 
                             Box(
                                 modifier = Modifier
                                     .clip(ApplePillShape)
                                     .background(chipBg)
+                                    .border(
+                                        width = 0.75.dp,
+                                        color = if (isSelected) {
+                                            Color.White.copy(alpha = 0.25f)
+                                        } else {
+                                            MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)
+                                        },
+                                        shape = ApplePillShape
+                                    )
                                     .clickable { selectedTab = tab }
                                     .padding(horizontal = 14.dp, vertical = 6.dp)
                             ) {
@@ -446,178 +709,6 @@ fun EmailScreen(
                     }
 
                     Spacer(modifier = Modifier.height(4.dp))
-
-                    if (filteredEmails.isEmpty() && isRefreshing) {
-                        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                            CircularProgressIndicator()
-                        }
-                    } else if (filteredEmails.isEmpty()) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .padding(32.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                Icon(
-                                    imageVector = Icons.Default.Email,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f),
-                                    modifier = Modifier.size(56.dp)
-                                )
-                                Spacer(modifier = Modifier.height(12.dp))
-                                Text(
-                                    text = if (searchQuery.isNotBlank()) "Ничего не найдено" else "Писем пока нет",
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                Text(
-                                    text = if (searchQuery.isNotBlank()) "Попробуйте изменить поисковый запрос" else "Потяните для обновления или нажмите значок синхронизации",
-                                    fontSize = 12.sp,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
-                                )
-                            }
-                        }
-                    } else {
-                        LazyColumn(
-                            modifier = Modifier.fillMaxSize(),
-                            state = listState,
-                            contentPadding = PaddingValues(
-                                start = 16.dp,
-                                end = 16.dp,
-                                top = 8.dp,
-                                bottom = 100.dp + WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
-                            ),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            groupedEmails.forEach { (dateGroupTitle, groupList) ->
-                                item(key = "group_header_$dateGroupTitle") {
-                                    Text(
-                                        text = dateGroupTitle,
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = AppleBlue,
-                                        modifier = Modifier.padding(start = 4.dp, top = 8.dp, bottom = 2.dp)
-                                    )
-                                }
-
-                                items(
-                                    items = groupList,
-                                    key = { it.id }
-                                ) { email ->
-                                    EmailListItemCard(
-                                        email = email,
-                                        onClick = {
-                                            selectedEmail = email
-                                            if (email.isUnread) {
-                                                scope.launch { emailRepository.markAsRead(email.id) }
-                                            }
-                                        }
-                                    )
-                                }
-                            }
-
-                            if (isLoadingOlder) {
-                                item(key = "footer_loading_older") {
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(vertical = 12.dp),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                        ) {
-                                            CircularProgressIndicator(
-                                                modifier = Modifier.size(16.dp),
-                                                strokeWidth = 2.dp,
-                                                color = AppleBlue
-                                            )
-                                            Text(
-                                                text = "Загрузка предыдущих писем...",
-                                                fontSize = 12.sp,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                                            )
-                                        }
-                                    }
-                                }
-                            } else if (loadOlderError != null) {
-                                item(key = "footer_error_older") {
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(vertical = 8.dp),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        TextButton(
-                                            onClick = {
-                                                scope.launch {
-                                                    loadOlderError = null
-                                                    isLoadingOlder = true
-                                                    val res = emailRepository.loadOlderEmails()
-                                                    isLoadingOlder = false
-                                                    if (res.isFailure) {
-                                                        loadOlderError = res.exceptionOrNull()?.localizedMessage ?: "Ошибка загрузки"
-                                                    }
-                                                }
-                                            }
-                                        ) {
-                                            Text(
-                                                text = "Не удалось загрузить старые письма. Повторить",
-                                                fontSize = 12.sp,
-                                                color = AppleBlue
-                                            )
-                                        }
-                                    }
-                                }
-                            } else if (hasMoreOlder && filteredEmails.isNotEmpty() && searchQuery.isBlank() && selectedTab == EmailFilterTab.ALL && emailRepository.oldestLoadedMessageNumber != null) {
-                                item(key = "footer_load_more_button") {
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(vertical = 6.dp),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        TextButton(
-                                            onClick = {
-                                                scope.launch {
-                                                    loadOlderError = null
-                                                    isLoadingOlder = true
-                                                    val res = emailRepository.loadOlderEmails()
-                                                    isLoadingOlder = false
-                                                    if (res.isFailure) {
-                                                        loadOlderError = res.exceptionOrNull()?.localizedMessage ?: "Ошибка загрузки"
-                                                    }
-                                                }
-                                            }
-                                        ) {
-                                            Text(
-                                                text = "Загрузить более ранние письма",
-                                                fontSize = 12.sp,
-                                                color = AppleBlue
-                                            )
-                                        }
-                                    }
-                                }
-                            } else if (!hasMoreOlder && filteredEmails.isNotEmpty() && searchQuery.isBlank() && selectedTab == EmailFilterTab.ALL) {
-                                item(key = "footer_all_loaded") {
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(vertical = 12.dp),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Text(
-                                            text = "Все письма загружены",
-                                            fontSize = 12.sp,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
                 }
             }
         }
@@ -1257,7 +1348,7 @@ fun EmailHtmlViewer(
     }
     val fullHtml = remember(htmlBody, plainBody, bottomPaddingPx) {
         val content = if (!htmlBody.isNullOrBlank()) {
-            htmlBody
+            sanitizeEmailHtml(htmlBody)
         } else {
             plainBody
                 .replace("&", "&amp;")
@@ -1269,6 +1360,8 @@ fun EmailHtmlViewer(
         <!DOCTYPE html>
         <html>
         <head>
+        <meta charset="UTF-8">
+        <meta http-equiv="Content-Type" content="text/html; charset=UTF-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes">
         <style>
             * { box-sizing: border-box; }
@@ -1326,23 +1419,48 @@ fun EmailHtmlViewer(
                 settings.apply {
                     javaScriptEnabled = false
                     domStorageEnabled = false
+                    allowFileAccess = false
+                    allowContentAccess = false
+                    blockNetworkLoads = true
+                    blockNetworkImage = true // Защита от скрытых веб-маяков и трекинговых пикселей
+                    mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
                     useWideViewPort = false
                     loadWithOverviewMode = true
                     defaultFontSize = 14
+                    defaultTextEncodingName = "UTF-8"
                     setSupportZoom(true)
                     builtInZoomControls = true
                     displayZoomControls = false
-                    blockNetworkImage = true // Защита от скрытых веб-маяков и трекинговых пикселей
                 }
                 webViewClient = object : WebViewClient() {
+                    override fun shouldInterceptRequest(
+                        view: WebView?,
+                        request: WebResourceRequest?
+                    ): WebResourceResponse? {
+                        val scheme = request?.url?.scheme?.lowercase()
+                        return if (scheme == "http" || scheme == "https" || scheme == "file" || scheme == "content") {
+                            WebResourceResponse("text/plain", "UTF-8", ByteArrayInputStream(ByteArray(0)))
+                        } else {
+                            super.shouldInterceptRequest(view, request)
+                        }
+                    }
+
                     override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
-                        val url = request.url.toString()
-                        try {
-                            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
-                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                            }
-                            view.context.startActivity(intent)
-                        } catch (_: Exception) {}
+                        val uri = request.url
+                        val scheme = uri?.scheme?.lowercase()
+                        if (scheme == "https" || scheme == "http" || scheme == "mailto") {
+                            try {
+                                val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+                                    if (scheme == "https" || scheme == "http") {
+                                        addCategory(Intent.CATEGORY_BROWSABLE)
+                                    }
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }
+                                view.context.startActivity(intent)
+                            } catch (_: Exception) {}
+                        } else {
+                            ru.mpei.assistant.util.AppLogger.w("EMAIL_WEBVIEW", "Blocked unsafe URI scheme in email: $scheme")
+                        }
                         return true
                     }
                 }
@@ -1350,7 +1468,7 @@ fun EmailHtmlViewer(
         },
         update = { webView ->
             webView.setBackgroundColor(android.graphics.Color.WHITE)
-            webView.loadDataWithBaseURL("https://mail.mpei.ru", fullHtml, "text/html", "UTF-8", null)
+            webView.loadDataWithBaseURL(null, fullHtml, "text/html", "UTF-8", null)
         },
         modifier = modifier
     )
@@ -1568,7 +1686,68 @@ fun formatDetailDate(timeMillis: Long): String {
     return SimpleDateFormat("EEE dd.MM.yyyy HH:mm", Locale("ru")).format(Date(timeMillis))
 }
 
+private val DANGEROUS_ATTACHMENT_EXTENSIONS = setOf(
+    "apk", "xapk", "apks", "dex", "jar", "sh", "bat", "exe"
+)
+
+private val DANGEROUS_ATTACHMENT_MIMES = setOf(
+    "application/vnd.android.package-archive",
+    "application/java-archive",
+    "application/x-msdownload",
+    "application/x-sh"
+)
+
+internal fun isDangerousAttachment(fileName: String, mimeType: String): Boolean {
+    val ext = fileName.substringAfterLast('.', "").lowercase().trim()
+    val normMime = mimeType.substringBefore(';').lowercase().trim()
+    return ext in DANGEROUS_ATTACHMENT_EXTENSIONS || normMime in DANGEROUS_ATTACHMENT_MIMES
+}
+
+internal fun sanitizeEmailHtml(rawHtml: String): String {
+    if (rawHtml.isBlank()) return ""
+    return try {
+        val doc = Jsoup.parse(rawHtml)
+        doc.select("script, iframe, frame, frameset, object, embed, applet, base, form").remove()
+        doc.select("meta[charset], meta[http-equiv]").remove()
+        doc.select("link[rel~=(?i)stylesheet]").remove()
+
+        val uriAttrs = listOf("href", "src", "action", "formaction", "poster", "xlink:href")
+        for (el in doc.allElements) {
+            val attrsToRemove = el.attributes().asList()
+                .filter { it.key.lowercase().startsWith("on") }
+                .map { it.key }
+            attrsToRemove.forEach { el.removeAttr(it) }
+
+            for (attrName in uriAttrs) {
+                if (el.hasAttr(attrName)) {
+                    val v = el.attr(attrName).trim()
+                    val vNorm = v.replace(Regex("[\\s\\u0000-\\u001F]"), "").lowercase()
+                    if (vNorm.startsWith("javascript:") ||
+                        vNorm.startsWith("vbscript:") ||
+                        vNorm.startsWith("data:text/html")
+                    ) {
+                        el.removeAttr(attrName)
+                    }
+                }
+            }
+        }
+        doc.body().html()
+    } catch (_: Exception) {
+        rawHtml
+            .replace(Regex("""<meta\b[^>]*\bcharset\s*=\s*["']?[^"'\s/>]+["']?[^>]*>""", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("""<meta\b[^>]*http-equiv\s*=\s*["']?content-type["']?[^>]*>""", RegexOption.IGNORE_CASE), "")
+    }
+}
+
 fun openAttachment(context: Context, file: File, mimeType: String) {
+    if (isDangerousAttachment(file.name, mimeType)) {
+        Toast.makeText(
+            context,
+            "Открытие исполняемых и установочных файлов (${file.extension.uppercase()}) заблокировано в целях безопасности",
+            Toast.LENGTH_LONG
+        ).show()
+        return
+    }
     try {
         val uri = FileProvider.getUriForFile(
             context,

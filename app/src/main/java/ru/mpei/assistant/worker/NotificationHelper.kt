@@ -58,12 +58,111 @@ fun buildAbsenceNotification(
     }
 }
 
+data class NotificationDeepLink(
+    val eventId: Long = System.nanoTime(),
+    val route: String,
+    val barsTab: String? = null,
+    val subjectName: String? = null,
+    val measureName: String? = null,
+    val emailId: Long? = null
+)
+
 object NotificationHelper {
 
     const val CHANNEL_GRADES = "channel_bars_grades"
     const val CHANNEL_ABSENCES = "channel_bars_absences"
     const val CHANNEL_EMAILS = "channel_mpei_emails"
     const val CHANNEL_LESSON_REMINDERS = "channel_lesson_reminders"
+
+    const val EXTRA_NAVIGATE_TO = "navigate_to"
+    const val EXTRA_BARS_TAB = "bars_tab"
+    const val EXTRA_SUBJECT_NAME = "subject_name"
+    const val EXTRA_MEASURE_NAME = "measure_name"
+    const val EXTRA_EMAIL_ID = "email_id"
+
+    const val BARS_TAB_GRADES = "grades"
+    const val BARS_TAB_ABSENCES = "absences"
+    const val MAX_EXTRA_TEXT_LENGTH = 200
+
+    private val ALLOWED_ROUTES = setOf("schedule", "bars", "email", "settings", "headman")
+    private val ALLOWED_BARS_TABS = setOf(BARS_TAB_GRADES, BARS_TAB_ABSENCES)
+
+    private fun sanitizeExtraText(raw: String?): String? {
+        if (raw == null) return null
+        val cleaned = buildString(raw.length) {
+            for (ch in raw) {
+                if (ch >= ' ' && ch != '\u007F') {
+                    append(ch)
+                }
+            }
+        }.trim().take(MAX_EXTRA_TEXT_LENGTH)
+        return cleaned.ifEmpty { null }
+    }
+
+    private fun buildPrivatePublicFallback(
+        context: Context,
+        channelId: String,
+        iconRes: Int
+    ) = NotificationCompat.Builder(context, channelId)
+        .setSmallIcon(iconRes)
+        .setContentTitle("Spark MPEI")
+        .setContentText("Новое уведомление в Spark MPEI")
+        .setPriority(NotificationCompat.PRIORITY_HIGH)
+        .setAutoCancel(true)
+        .build()
+
+    fun parseDeepLink(intent: Intent?): NotificationDeepLink? {
+        val rawRoute = intent?.getStringExtra(EXTRA_NAVIGATE_TO)
+        val rawBarsTab = intent?.getStringExtra(EXTRA_BARS_TAB)
+        val subjectName = intent?.getStringExtra(EXTRA_SUBJECT_NAME)
+        val measureName = intent?.getStringExtra(EXTRA_MEASURE_NAME)
+        val emailId = if (intent?.hasExtra(EXTRA_EMAIL_ID) == true) {
+            intent.getLongExtra(EXTRA_EMAIL_ID, -1L).takeIf { it >= 0L }
+        } else null
+        return parseDeepLinkFields(
+            rawRoute = rawRoute,
+            rawBarsTab = rawBarsTab,
+            subjectName = subjectName,
+            measureName = measureName,
+            emailId = emailId
+        )
+    }
+
+    internal fun parseDeepLinkFields(
+        rawRoute: String?,
+        rawBarsTab: String?,
+        subjectName: String?,
+        measureName: String?,
+        emailId: Long?
+    ): NotificationDeepLink? {
+        val cleanRoute = sanitizeExtraText(rawRoute)?.lowercase() ?: return null
+        val normalizedRoute = if (cleanRoute == "absences") "bars" else cleanRoute
+        if (normalizedRoute !in ALLOWED_ROUTES) return null
+
+        val barsTab = when {
+            cleanRoute == "absences" -> BARS_TAB_ABSENCES
+            normalizedRoute == "bars" -> {
+                val candidate = sanitizeExtraText(rawBarsTab)?.lowercase()
+                if (candidate != null && candidate in ALLOWED_BARS_TABS) candidate else BARS_TAB_GRADES
+            }
+            else -> null
+        }
+        return NotificationDeepLink(
+            route = normalizedRoute,
+            barsTab = barsTab,
+            subjectName = sanitizeExtraText(subjectName),
+            measureName = sanitizeExtraText(measureName),
+            emailId = emailId?.takeIf { it > 0L }
+        )
+    }
+
+    fun clearDeepLinkExtras(intent: Intent?) {
+        intent?.removeExtra(EXTRA_NAVIGATE_TO)
+        intent?.removeExtra(EXTRA_BARS_TAB)
+        intent?.removeExtra(EXTRA_SUBJECT_NAME)
+        intent?.removeExtra(EXTRA_MEASURE_NAME)
+        intent?.removeExtra(EXTRA_EMAIL_ID)
+    }
 
     fun createChannels(context: Context) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -109,16 +208,26 @@ object NotificationHelper {
         }
     }
 
-    fun showGradeNotification(context: Context, id: Int, title: String, text: String) {
+    fun showGradeNotification(
+        context: Context,
+        id: Int,
+        title: String,
+        text: String,
+        subjectName: String? = null,
+        measureName: String? = null
+    ) {
         val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        
+
         val intent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            putExtra("navigate_to", "bars")
+            putExtra(EXTRA_NAVIGATE_TO, "bars")
+            putExtra(EXTRA_BARS_TAB, BARS_TAB_GRADES)
+            if (!subjectName.isNullOrBlank()) putExtra(EXTRA_SUBJECT_NAME, subjectName)
+            if (!measureName.isNullOrBlank()) putExtra(EXTRA_MEASURE_NAME, measureName)
         }
         val pendingIntent = PendingIntent.getActivity(
             context,
-            id,
+            id xor 0x10000000,
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
@@ -129,6 +238,10 @@ object NotificationHelper {
             .setContentText(text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(
+                buildPrivatePublicFallback(context, CHANNEL_GRADES, android.R.drawable.ic_dialog_info)
+            )
             .setContentIntent(pendingIntent)
             .setAutoCancel(true)
             .build()
@@ -141,17 +254,20 @@ object NotificationHelper {
         id: Int,
         title: String,
         text: String,
-        isWarning: Boolean = false
+        isWarning: Boolean = false,
+        subjectName: String? = null
     ) {
         val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
 
         val intent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            putExtra("navigate_to", "absences")
+            putExtra(EXTRA_NAVIGATE_TO, "bars")
+            putExtra(EXTRA_BARS_TAB, BARS_TAB_ABSENCES)
+            if (!subjectName.isNullOrBlank()) putExtra(EXTRA_SUBJECT_NAME, subjectName)
         }
         val pendingIntent = PendingIntent.getActivity(
             context,
-            id,
+            id xor 0x20000000,
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
@@ -164,6 +280,10 @@ object NotificationHelper {
             .setContentText(text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(
+                buildPrivatePublicFallback(context, CHANNEL_ABSENCES, iconRes)
+            )
             .setContentIntent(pendingIntent)
             .setAutoCancel(true)
             .build()
@@ -176,17 +296,19 @@ object NotificationHelper {
         id: Int,
         sender: String,
         subject: String,
-        snippet: String
+        snippet: String,
+        emailId: Long = id.toLong()
     ) {
         val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
 
         val intent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            putExtra("navigate_to", "email")
+            putExtra(EXTRA_NAVIGATE_TO, "email")
+            putExtra(EXTRA_EMAIL_ID, emailId)
         }
         val pendingIntent = PendingIntent.getActivity(
             context,
-            id,
+            id xor 0x30000000,
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
@@ -200,6 +322,10 @@ object NotificationHelper {
             .setContentText(subject)
             .setStyle(NotificationCompat.BigTextStyle().bigText(body))
             .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(
+                buildPrivatePublicFallback(context, CHANNEL_EMAILS, android.R.drawable.ic_dialog_email)
+            )
             .setContentIntent(pendingIntent)
             .setAutoCancel(true)
             .build()

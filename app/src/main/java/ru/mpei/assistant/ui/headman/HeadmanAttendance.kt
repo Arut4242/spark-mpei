@@ -14,6 +14,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -24,7 +25,12 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
 @Composable
-internal fun HeadmanAttendance(repository: HeadmanRepository, journal: HeadmanJournal) {
+internal fun HeadmanAttendance(
+    repository: HeadmanRepository,
+    journal: HeadmanJournal,
+    topContentPadding: Dp = 8.dp,
+    headerContent: (@Composable () -> Unit)? = null
+) {
     var dateText by rememberSaveable { mutableStateOf(headmanDay().toString()) }
     var followJournalDay by rememberSaveable { mutableStateOf(true) }
     var bySubject by rememberSaveable { mutableStateOf(false) }
@@ -62,58 +68,73 @@ internal fun HeadmanAttendance(repository: HeadmanRepository, journal: HeadmanJo
         dateText = value.toString(); followJournalDay = false; bySubject = false
     }
 
-    Column(Modifier.fillMaxSize()) {
-        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            FilterChip(selected = !bySubject, onClick = { bySubject = false }, label = { Text("По дате") })
-            FilterChip(selected = bySubject, onClick = { bySubject = true }, label = { Text("По предмету") })
+    val bottomPadding = 100.dp + WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(top = topContentPadding + 4.dp, bottom = bottomPadding),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        if (headerContent != null) {
+            item(key = "headman_journal_header") {
+                headerContent()
+            }
         }
-        if (bySubject) {
-            val options = listOf("Все предметы") + subjects.map { it.name }.distinct()
-            HeadmanChoice("Предмет", subject.ifBlank { "Все предметы" }, options) { index ->
-                subject = if (index == 0) "" else options[index]
-            }
-        } else {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                IconButton(onClick = { chooseDate(date.minusDays(1)) }) {
-                    Icon(Icons.AutoMirrored.Filled.ArrowBack, "Предыдущий день")
+        item(key = "headman_attendance_controls") {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(selected = !bySubject, onClick = { bySubject = false }, label = { Text("По дате") })
+                    FilterChip(selected = bySubject, onClick = { bySubject = true }, label = { Text("По предмету") })
                 }
-                TextButton(onClick = {
-                    DatePickerDialog(context, { _, year, month, day -> chooseDate(LocalDate.of(year, month + 1, day)) },
-                        date.year, date.monthValue - 1, date.dayOfMonth).show()
-                }, modifier = Modifier.weight(1f)) { Text(date.format(formatter)) }
-                IconButton(onClick = { chooseDate(date.plusDays(1)) }) {
-                    Icon(Icons.AutoMirrored.Filled.ArrowForward, "Следующий день")
-                }
-            }
-            Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
-                listOf("Вчера" to today.minusDays(1), "Сегодня" to today, "Завтра" to today.plusDays(1)).forEach { (label, value) ->
-                    FilterChip(selected = date == value, onClick = { chooseDate(value) }, label = { Text(label) })
-                }
-            }
-            if (followJournalDay && date != today) Text("До 08:00 показаны вчерашние занятия",
-                modifier = Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.bodySmall)
-        }
-        TextButton(onClick = { retry++ }, enabled = !loading, modifier = Modifier.align(Alignment.End)) { Text("Обновить") }
-        if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
-        error?.let { HeadmanError(it) { retry++ } }
-        val bottomPadding = 100.dp + WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
-        LazyColumn(
-            modifier = Modifier.weight(1f),
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = bottomPadding),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            if (!loading && error == null && lessons.isEmpty()) item {
-                Text("В журнале нет занятий по выбранному фильтру")
-            }
-            items(lessons, key = { it.id }) { lesson ->
-                Card(onClick = { selectedLesson = lesson }, modifier = Modifier.fillMaxWidth()) {
-                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(lesson.title, style = MaterialTheme.typography.titleSmall)
-                        if (lesson.status.isNotBlank()) Text(lesson.status, style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.primary)
-                        Text(lesson.summary, style = MaterialTheme.typography.bodySmall)
-                        Text("Отметить посещаемость", style = MaterialTheme.typography.labelMedium)
+                if (bySubject) {
+                    val options = listOf("Все предметы") + subjects.map { it.name }.distinct()
+                    HeadmanChoice("Предмет", subject.ifBlank { "Все предметы" }, options) { index ->
+                        subject = if (index == 0) "" else options[index]
                     }
+                } else {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(onClick = { chooseDate(date.minusDays(1)) }) {
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, "Предыдущий день")
+                        }
+                        TextButton(onClick = {
+                            DatePickerDialog(context, { _, year, month, day -> chooseDate(LocalDate.of(year, month + 1, day)) },
+                                date.year, date.monthValue - 1, date.dayOfMonth).show()
+                        }, modifier = Modifier.weight(1f)) { Text(date.format(formatter)) }
+                        IconButton(onClick = { chooseDate(date.plusDays(1)) }) {
+                            Icon(Icons.AutoMirrored.Filled.ArrowForward, "Следующий день")
+                        }
+                    }
+                    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
+                        listOf("Вчера" to today.minusDays(1), "Сегодня" to today, "Завтра" to today.plusDays(1)).forEach { (label, value) ->
+                            FilterChip(selected = date == value, onClick = { chooseDate(value) }, label = { Text(label) })
+                        }
+                    }
+                    if (followJournalDay && date != today) Text("До 08:00 показаны вчерашние занятия",
+                        modifier = Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.bodySmall)
+                }
+                TextButton(onClick = { retry++ }, enabled = !loading, modifier = Modifier.align(Alignment.End)) { Text("Обновить") }
+                if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
+                error?.let { HeadmanError(it) { retry++ } }
+            }
+        }
+        if (!loading && error == null && lessons.isEmpty()) item(key = "headman_attendance_empty") {
+            Text(
+                "В журнале нет занятий по выбранному фильтру",
+                modifier = Modifier.padding(horizontal = 16.dp)
+            )
+        }
+        items(lessons, key = { it.id }) { lesson ->
+            Card(
+                onClick = { selectedLesson = lesson },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+            ) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(lesson.title, style = MaterialTheme.typography.titleSmall)
+                    if (lesson.status.isNotBlank()) Text(lesson.status, style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary)
+                    Text(lesson.summary, style = MaterialTheme.typography.bodySmall)
+                    Text("Отметить посещаемость", style = MaterialTheme.typography.labelMedium)
                 }
             }
         }

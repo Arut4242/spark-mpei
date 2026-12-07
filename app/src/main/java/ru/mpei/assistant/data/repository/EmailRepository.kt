@@ -60,11 +60,12 @@ class EmailRepository(
      * Расшифровывает тело письма при извлечении из базы данных
      */
     private fun decryptEmail(email: EmailMessage): EmailMessage {
-        val decBodyText = KeystoreCrypto.decrypt(email.bodyText) ?: "[Ошибка расшифровки сообщения]"
-        val decBodyHtml = KeystoreCrypto.decrypt(email.bodyHtml)
+        val rawBodyText = KeystoreCrypto.decrypt(email.bodyText) ?: "[Ошибка расшифровки сообщения]"
+        val rawBodyHtml = KeystoreCrypto.decrypt(email.bodyHtml)
         return email.copy(
-            bodyText = decBodyText,
-            bodyHtml = decBodyHtml
+            snippet = OsepMailClient.repairUtf8MojibakeIfNeeded(email.snippet),
+            bodyText = OsepMailClient.repairUtf8MojibakeIfNeeded(rawBodyText),
+            bodyHtml = rawBodyHtml?.let { OsepMailClient.repairUtf8MojibakeIfNeeded(it) }
         )
     }
 
@@ -79,11 +80,11 @@ class EmailRepository(
     fun getLogin(): String = sessionStorage.osepLogin ?: ""
 
     suspend fun login(login: String, pass: String): Result<Unit> {
-        ru.mpei.assistant.util.AppLogger.i("EMAIL_REPO", "User login attempt for '$login'")
+        ru.mpei.assistant.util.AppLogger.i("EMAIL_REPO", "User login attempt started")
         val testRes = mailClient.testConnection(login, pass)
         if (testRes.isFailure) {
             val err = testRes.exceptionOrNull() ?: Exception("Ошибка подключения к серверу почты ОСЭП")
-            ru.mpei.assistant.util.AppLogger.e("EMAIL_REPO", "Login failed for '$login'", err)
+            ru.mpei.assistant.util.AppLogger.e("EMAIL_REPO", "Login failed", err)
             return Result.failure(err)
         }
 
@@ -192,7 +193,8 @@ class EmailRepository(
                         id = (newEmail.id and 0x7FFFFFFF).toInt(),
                         sender = newEmail.senderName,
                         subject = newEmail.subject,
-                        snippet = newEmail.snippet
+                        snippet = newEmail.snippet,
+                        emailId = newEmail.id
                     )
                 }
             }

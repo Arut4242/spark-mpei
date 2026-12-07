@@ -23,8 +23,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.unit.Dp
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.HelpOutline
 import androidx.compose.material.icons.filled.CheckCircle
@@ -75,7 +78,9 @@ import kotlinx.coroutines.launch
 import ru.mpei.assistant.data.model.absence.SubjectAbsence
 import ru.mpei.assistant.data.repository.AbsenceRepository
 import ru.mpei.assistant.data.repository.BarsRepository
+import ru.mpei.assistant.ui.theme.AppleBlue
 import ru.mpei.assistant.ui.theme.MpeiGreenBg
+import ru.mpei.assistant.ui.theme.AppleBlue
 import ru.mpei.assistant.ui.theme.MpeiGreenBgDark
 import ru.mpei.assistant.ui.theme.MpeiGreenSuccess
 import ru.mpei.assistant.ui.theme.MpeiGreenSuccessDark
@@ -138,30 +143,7 @@ fun AbsencesScreen(
 ) {
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
-    val absences by absenceRepository.getAbsencesFlow().collectAsState(initial = emptyList())
-    val barsSubjects by (barsRepository?.getSubjectsFlow() ?: flowOf(emptyList())).collectAsState(initial = emptyList())
-
-    val barsControlTypeMap = remember(barsSubjects) {
-        barsSubjects.associate { it.name.trim().lowercase() to it.controlType }
-    }
-
     var showRuleInfoDialog by remember { mutableStateOf(false) }
-
-    LaunchedEffect(Unit) {
-        if (absenceRepository.isAuthorizedInBars()) {
-            absenceRepository.syncWithBarsAndSchedule()
-        }
-    }
-
-    // Statistics (only for regular exam/credit subjects with automat condition)
-    val examSubjects = remember(absences, barsControlTypeMap) {
-        absences.filterNot { isSubjectCumulativeCredit(it, barsControlTypeMap) }
-    }
-    val totalExamSubjects = examSubjects.size
-    val isBorderline24 = { item: SubjectAbsence -> item.totalSemesterPairs == 24 && item.unexcusedPairs == 2 }
-    val greenCount = examSubjects.count { it.isAutomatAllowedByAbsences && it.remainingAllowedPairs > 0 && !isBorderline24(it) }
-    val warningCount = examSubjects.count { (it.isAutomatAllowedByAbsences && it.remainingAllowedPairs == 0 && it.unexcusedPairs > 0) || isBorderline24(it) }
-    val redCount = examSubjects.count { !it.isAutomatAllowedByAbsences && !isBorderline24(it) }
 
     Scaffold(
         modifier = modifier.fillMaxSize(),
@@ -208,64 +190,223 @@ fun AbsencesScreen(
         },
         snackbarHost = { AppleSnackbarHost(snackbarHostState) }
     ) { innerPadding ->
-        LazyColumn(
+        AbsencesContent(
+            absenceRepository = absenceRepository,
+            barsRepository = barsRepository,
+            snackbarHostState = snackbarHostState,
+            onShowRuleInfo = { showRuleInfoDialog = true },
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPadding),
-            contentPadding = PaddingValues(
-                start = 16.dp,
-                end = 16.dp,
-                top = 8.dp,
-                bottom = 100.dp + WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
-            ),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
-        ) {
-            // Rule Banner Card
-            item(key = "rule_banner", contentType = "Banner") {
-                RuleBannerCard(
-                    totalSubjects = totalExamSubjects,
-                    greenCount = greenCount,
-                    warningCount = warningCount,
-                    redCount = redCount,
-                    onInfoClick = { showRuleInfoDialog = true }
-                )
-            }
+                .padding(innerPadding)
+        )
+    }
 
-            if (absences.isEmpty()) {
-                item(key = "empty_state", contentType = "Empty") {
-                    EmptyAbsencesCard(
-                        onSyncClick = {
-                            scope.launch {
-                                val res = absenceRepository.syncWithBarsAndSchedule()
-                                if (res.isSuccess) {
-                                    snackbarHostState.showSnackbar("Данные о пропусках обновлены из БАРС")
-                                } else {
-                                    val msg = res.exceptionOrNull()?.message ?: "Ошибка синхронизации"
-                                    snackbarHostState.showSnackbar("Ошибка: $msg")
-                                }
-                            }
-                        }
-                    )
+    if (showRuleInfoDialog) {
+        MpeiRuleDialog(onDismiss = { showRuleInfoDialog = false })
+    }
+}
+
+@Composable
+fun AbsencesContent(
+    absenceRepository: AbsenceRepository,
+    barsRepository: BarsRepository? = null,
+    snackbarHostState: SnackbarHostState,
+    onShowRuleInfo: () -> Unit,
+    highlightedSubjectName: String? = null,
+    skipInitialSync: Boolean = false,
+    topContentPadding: Dp = 8.dp,
+    listState: LazyListState = rememberLazyListState(),
+    modifier: Modifier = Modifier
+) {
+    val scope = rememberCoroutineScope()
+    val absences by absenceRepository.getAbsencesFlow().collectAsState(initial = emptyList())
+    val barsSubjects by (barsRepository?.getSubjectsFlow() ?: flowOf(emptyList())).collectAsState(initial = emptyList())
+
+    val barsControlTypeMap = remember(barsSubjects) {
+        barsSubjects.associate { it.name.trim().lowercase() to it.controlType }
+    }
+
+    LaunchedEffect(Unit) {
+        if (!skipInitialSync && absenceRepository.isAuthorizedInBars()) {
+            absenceRepository.syncWithBarsAndSchedule()
+        }
+    }
+
+    LaunchedEffect(highlightedSubjectName, absences) {
+        if (!highlightedSubjectName.isNullOrBlank() && absences.isNotEmpty()) {
+            val target = highlightedSubjectName.trim()
+            val idx = absences.indexOfFirst {
+                it.subjectName.trim().equals(target, ignoreCase = true)
+            }.let { found ->
+                if (found >= 0) found else absences.indexOfFirst {
+                    it.subjectName.trim().contains(target, ignoreCase = true) ||
+                        target.contains(it.subjectName.trim(), ignoreCase = true)
                 }
-            } else {
-                items(
-                    items = absences,
-                    key = { it.subjectName },
-                    contentType = { "SubjectAbsenceCard" }
-                ) { item ->
-                    val isCumulative = isSubjectCumulativeCredit(item, barsControlTypeMap)
-                    SubjectAbsenceCard(
-                        absence = item,
-                        isCumulativeCredit = isCumulative
-                    )
-                }
+            }
+            if (idx >= 0) {
+                // Header items: total_summary_card (0) + rule_banner (1)
+                listState.animateScrollToItem(idx + 2)
             }
         }
     }
 
-    // Dialog: MPEI 6.25% Rule Info
-    if (showRuleInfoDialog) {
-        MpeiRuleDialog(onDismiss = { showRuleInfoDialog = false })
+    val totalUnexcusedPairs = remember(absences) { absences.sumOf { it.unexcusedPairs } }
+    val totalExcusedPairs = remember(absences) { absences.sumOf { it.excusedPairs } }
+    val totalAllAbsences = totalUnexcusedPairs + totalExcusedPairs
+
+    // Statistics (only for regular exam/credit subjects with automat condition)
+    val examSubjects = remember(absences, barsControlTypeMap) {
+        absences.filterNot { isSubjectCumulativeCredit(it, barsControlTypeMap) }
+    }
+    val totalExamSubjects = examSubjects.size
+    val isBorderline24 = { item: SubjectAbsence -> item.totalSemesterPairs == 24 && item.unexcusedPairs == 2 }
+    val greenCount = examSubjects.count { it.isAutomatAllowedByAbsences && it.remainingAllowedPairs > 0 && !isBorderline24(it) }
+    val warningCount = examSubjects.count { (it.isAutomatAllowedByAbsences && it.remainingAllowedPairs == 0 && it.unexcusedPairs > 0) || isBorderline24(it) }
+    val redCount = examSubjects.count { !it.isAutomatAllowedByAbsences && !isBorderline24(it) }
+
+    LazyColumn(
+        state = listState,
+        modifier = modifier.fillMaxSize(),
+        contentPadding = PaddingValues(
+            start = 16.dp,
+            end = 16.dp,
+            top = topContentPadding,
+            bottom = 100.dp + WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+        ),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        // Total Absences Summary Card
+        item(key = "total_summary_card", contentType = "SummaryBanner") {
+            TotalAbsencesSummaryCard(
+                totalAbsences = totalAllAbsences,
+                unexcusedPairs = totalUnexcusedPairs,
+                excusedPairs = totalExcusedPairs
+            )
+        }
+
+        // Rule Banner Card
+        item(key = "rule_banner", contentType = "Banner") {
+            RuleBannerCard(
+                totalSubjects = totalExamSubjects,
+                greenCount = greenCount,
+                warningCount = warningCount,
+                redCount = redCount,
+                onInfoClick = onShowRuleInfo
+            )
+        }
+
+        if (absences.isEmpty()) {
+            item(key = "empty_state", contentType = "Empty") {
+                EmptyAbsencesCard(
+                    onSyncClick = {
+                        scope.launch {
+                            val res = absenceRepository.syncWithBarsAndSchedule()
+                            if (res.isSuccess) {
+                                snackbarHostState.showSnackbar("Данные о пропусках обновлены из БАРС")
+                            } else {
+                                val msg = res.exceptionOrNull()?.message ?: "Ошибка синхронизации"
+                                snackbarHostState.showSnackbar("Ошибка: $msg")
+                            }
+                        }
+                    }
+                )
+            }
+        } else {
+            items(
+                items = absences,
+                key = { it.subjectName },
+                contentType = { "SubjectAbsenceCard" }
+            ) { item ->
+                val isCumulative = isSubjectCumulativeCredit(item, barsControlTypeMap)
+                val isHighlighted = !highlightedSubjectName.isNullOrBlank() && (
+                    item.subjectName.trim().equals(highlightedSubjectName.trim(), ignoreCase = true) ||
+                        item.subjectName.trim().contains(highlightedSubjectName.trim(), ignoreCase = true)
+                )
+                SubjectAbsenceCard(
+                    absence = item,
+                    isCumulativeCredit = isCumulative,
+                    isHighlighted = isHighlighted
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun TotalAbsencesSummaryCard(
+    totalAbsences: Int,
+    unexcusedPairs: Int,
+    excusedPairs: Int
+) {
+    val isDark = isAppInDarkTheme()
+    val unexcusedColor = if (unexcusedPairs > 0) {
+        if (isDark) WarnTextDark else WarnTextLight
+    } else {
+        MaterialTheme.colorScheme.onSurface
+    }
+
+    Card(
+        shape = CardCornerShape,
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column {
+                    Text(
+                        text = "Всего пропусков",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = "Суммарно по всем дисциплинам",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .clip(BadgeCornerShape)
+                        .background(MaterialTheme.colorScheme.primary.copy(alpha = if (isDark) 0.22f else 0.12f))
+                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                ) {
+                    Text(
+                        text = formatPairs(totalAbsences),
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                AbsenceStatBox(
+                    modifier = Modifier.weight(1f),
+                    title = "Без причины",
+                    subtitle = "влияют на автомат",
+                    count = unexcusedPairs,
+                    accentColor = unexcusedColor
+                )
+                AbsenceStatBox(
+                    modifier = Modifier.weight(1f),
+                    title = "По справке",
+                    subtitle = "уважительные",
+                    count = excusedPairs,
+                    accentColor = MaterialTheme.colorScheme.primary
+                )
+            }
+        }
     }
 }
 
@@ -386,6 +527,7 @@ private fun BannerStatusPill(
 fun SubjectAbsenceCard(
     absence: SubjectAbsence,
     isCumulativeCredit: Boolean = false,
+    isHighlighted: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val isDark = isAppInDarkTheme()
@@ -431,8 +573,13 @@ fun SubjectAbsenceCard(
     Card(
         shape = CardCornerShape,
         colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surface
+            containerColor = if (isHighlighted) {
+                AppleBlue.copy(alpha = if (isDark) 0.14f else 0.07f)
+            } else {
+                MaterialTheme.colorScheme.surface
+            }
         ),
+        border = if (isHighlighted) BorderStroke(2.dp, AppleBlue) else null,
         elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
         modifier = modifier.fillMaxWidth()
     ) {
@@ -720,7 +867,7 @@ private fun EmptyAbsencesCard(
 }
 
 @Composable
-private fun MpeiRuleDialog(onDismiss: () -> Unit) {
+fun MpeiRuleDialog(onDismiss: () -> Unit) {
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Требования к автомату (НИУ «МЭИ»)") },
